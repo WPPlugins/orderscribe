@@ -343,6 +343,71 @@ class Potoorder_Prices {
 	}
 
 	/**
+	 * What a line costs at the buyer's price, for the number of shop units that is really sent.
+	 *
+	 * As long as the number is ours, the buyer's line total stands, also after 1000 pieces became 2 cases. A person who
+	 * types another number either sends less or more (2 of the 10 they asked for: 2 x their price), or does the
+	 * conversion we did not do (1000 pieces: 2 cases, and the total stays). Which one it is shows in the price: the
+	 * buyer's price for one shop unit has to be near ours, by the same rule as Potoorder_Matcher::check (half to double).
+	 *
+	 * @param array      $line  the purchase order's line with a numeric unit_price
+	 * @param float      $qty   shop units to send
+	 * @param float      $ours  shop units we worked out before the person's change; 0 = the document's own number
+	 * @param string     $name  the product's name, for "Case of 500"
+	 * @param float|null $price what this customer pays for one shop unit; null = not known
+	 */
+	public static function po_line_total( array $line, $qty, $ours = 0, $name = '', $price = null ) {
+		$unit   = (float) $line['unit_price'];
+		$asked  = isset( $line['quantity'] ) && (float) $line['quantity'] > 0 ? (float) $line['quantity'] : 1.0;
+		$before = $ours > 0 ? (float) $ours : $asked;
+		$equal  = function ( $a, $b ) {
+			return abs( $a - $b ) < 0.000001;
+		};
+		if ( $equal( $qty, $before ) ) {
+			return $unit * $asked;
+		}
+		// A rate = how many of the buyer's units one shop unit holds. $off() = how far the buyer's price is from ours then.
+		$off     = function ( $rate ) use ( $unit, $price ) {
+			return $unit > 0 && $price > 0 ? abs( log( $unit * $rate / $price ) ) : 0.0;
+		};
+		$held    = $asked / $before;
+		$kept    = $asked / $qty; // the rate at which the line total stays as it is
+		$written = array();
+		foreach ( Potoorder_Matcher::packs( $name ) as $p ) {
+			$written[] = (float) $p[1];
+		}
+		$text = ( isset( $line['description'] ) ? $line['description'] : '' ) . ' ' . ( isset( $line['description_en'] ) ? $line['description_en'] : '' );
+		foreach ( Potoorder_Matcher::packs( $text ) as $p ) {
+			if ( $p[1] > 0 ) {
+				$written[] = (float) $p[1];
+				$written[] = 1 / $p[1];
+			}
+		}
+		$rates = array_merge( array( $held ), array_filter( $written ), array( 1.0 ) );
+		$typed = false; // the typed number is the document's number in a pack size that is written there
+		foreach ( array_filter( $written ) as $r ) {
+			$typed = $typed || $equal( $r * $qty, $asked );
+		}
+		// A product without a price in the shop has nothing to compare with; then the numbers alone say it.
+		if ( $typed && ( ! ( $price > 0 ) || $off( $kept ) < $off( $held ) ) ) {
+			return $unit * $kept * $qty;
+		}
+		$best = $held;
+		foreach ( $rates as $r ) {
+			if ( $off( $r ) <= log( 2 ) + 0.000000001 ) {
+				return $unit * $r * $qty;
+			}
+			$best = $off( $r ) < $off( $best ) ? $r : $best;
+		}
+		// No pack size is written, but the prices are far apart and the typed number brings them together.
+		$whole = $equal( $kept, round( $kept ) ) || $equal( 1 / $kept, round( 1 / $kept ) );
+		if ( $whole && $off( $kept ) <= log( 2 ) + 0.000000001 && $off( $held ) > log( 3 ) ) {
+			$best = $kept;
+		}
+		return $unit * $best * $qty;
+	}
+
+	/**
 	 * Does the buyer's price on the line differ from what this customer pays? Line totals are compared, so a price
 	 * per piece still compares after pieces became packs. Our total counts with and without tax, so a buyer who writes
 	 * net prices into a store with gross prices (or the other way) is not stopped for that. The price for this

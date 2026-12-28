@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       OrderScribe - Purchase Order Reader for WooCommerce
  * Description:       Turns purchase orders your B2B customers email you (PDF, Excel, CSV, Word or plain text) into WooCommerce orders. AI reads every line, matches it to your products and creates the order for you.
- * Version:           0.8.4
+ * Version:           0.8.4.1
  * Requires at least: 7.0
  * Requires PHP:      7.4
  * Requires Plugins:  woocommerce
@@ -16,7 +16,7 @@
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'POTOORDER_VERSION', '0.8.4' );
+define( 'POTOORDER_VERSION', '0.8.4.1' );
 define( 'POTOORDER_FILE', __FILE__ );
 define( 'POTOORDER_DIR', plugin_dir_path( __FILE__ ) );
 

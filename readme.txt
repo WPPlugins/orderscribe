@@ -2,9 +2,9 @@
 Contributors: maksimsburcenko
 Tags: woocommerce, b2b, wholesale, purchase order, order import
 Requires at least: 7.0
-Tested up to: 7.1
+Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 0.8.4
+Stable tag: 0.8.4.1
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -102,6 +102,9 @@ Yes, each attached file is read on its own (up to 5 files per email; the same fi
 The next order waits with a message until you enter a licence key or your own Anthropic key. The free orders do not come back next month or when you connect the store again. Orders that fail to read and documents that are not orders are not counted.
 
 == Changelog ==
+
+= 0.8.4.1 =
+* Fixed: with "Use the prices written on the purchase order", an order for which you changed the quantity kept the buyer's full line total. 2 sent of 10 ordered at 5.00 now costs 10.00, not 50.00. If the order counts pieces and you type cases (2 cases for 1000 pieces), the total stays as the buyer wrote it.
 
 = 0.8.4 =
 * Long purchase orders are read in parts, so a long order no longer stops with "split it into smaller files".

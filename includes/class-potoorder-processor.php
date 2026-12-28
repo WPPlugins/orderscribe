@@ -575,8 +575,10 @@ class Potoorder_Processor {
 			}
 			$args = array();
 			if ( $use_po_price && isset( $line['unit_price'] ) && is_numeric( $line['unit_price'] ) ) {
-				// The buyer's line total stays the same when pieces were turned into packs.
-				$args['subtotal'] = $args['total'] = (float) $line['unit_price'] * max( 1, (float) $line['quantity'] );
+				// The buyer's line total stays the same when pieces were turned into packs, and follows a person's number.
+				$ours  = ! empty( $matches[ $i ]['qty'] ) ? (float) $matches[ $i ]['qty'] : (float) $line['quantity'];
+				$price = abs( $qty - $ours ) < 0.000001 ? null : Potoorder_Prices::unit_price( $product, $customer_id, $qty );
+				$args['subtotal'] = $args['total'] = Potoorder_Prices::po_line_total( $line, $qty, $ours, $product->get_name(), $price );
 			} else {
 				// WooCommerce itself would charge the list price here: a wholesale customer pays their own.
 				$own = Potoorder_Prices::for_customer( $product, $customer_id, $qty );
