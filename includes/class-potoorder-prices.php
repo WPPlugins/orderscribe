@@ -6,7 +6,10 @@ defined( 'ABSPATH' ) || exit;
  *
  * Supported: WooCommerce Wholesale Prices (role prices; the premium add-on's category, general and quantity discounts
  * through the plugin's own price filters) and B2BKing (prices per customer and per customer group, tiered prices, and
- * discount rules shown as the product price). Other plugins can answer the 'potoorder_customer_price' filter.
+ * discount rules shown as the product price) are read directly. Plugins that change prices only in the shop's cart
+ * (Whols, WholesaleX, Tiered Pricing Table, the role price plugins in cart_plugins(), and any other one the store
+ * ticks in the settings) are asked through the store's own cart, see Potoorder_Storefront. Other plugins can answer
+ * the 'potoorder_customer_price' filter.
  * Prices come back as the store enters them (with or without tax, as the store is set up), like WC_Product::get_price().
  * The price plugins read "the current user" for their rules, so every lookup runs as the customer of the order.
  */
@@ -17,8 +20,21 @@ class Potoorder_Prices {
 	/** @var array cache: customer id|product id|quantity => price row or null */
 	private static $cache = array();
 
+	/** @var array answers of the store's cart: customer id|product id|quantity => array( 'price', 'list' ) */
+	private static $cart = array();
+
+	/** @var string why the store's cart gave no prices, for a person; '' = no problem */
+	private static $problem = '';
+
 	public static function reset_cache() {
-		self::$cache = array();
+		self::$cache   = array();
+		self::$cart    = array();
+		self::$problem = '';
+	}
+
+	/** A sentence when the customer's prices could not be read, else ''. Such an order must not be created by itself. */
+	public static function problem() {
+		return self::$problem;
 	}
 
 	/** Names of the supported price plugins that are active, for the settings page. */
@@ -30,7 +46,93 @@ class Potoorder_Prices {
 		if ( self::has_b2bking() ) {
 			$out[] = 'B2BKing';
 		}
-		return $out;
+		return array_merge( $out, self::cart_plugins() );
+	}
+
+	/** Active price plugins whose prices exist only in the shop's cart. */
+	private static function cart_plugins() {
+		$known = array(
+			'Whols'                                    => defined( 'WHOLS_VERSION' ),
+			'WholesaleX'                               => defined( 'WHOLESALEX_VER' ),
+			'Tiered Pricing Table'                     => class_exists( 'TierPricingTable\\TierPricingTablePlugin', false ),
+			'Role Based Pricing (Meow Crew)'           => class_exists( 'MeowCrew\\RoleAndCustomerBasedPricing\\RoleAndCustomerBasedPricingPlugin', false ),
+			'ELEX Role Based Pricing'                  => class_exists( 'Elex_Pricing_Discounts_By_User_Role_WooCommerce', false ),
+			'Product Prices by User Roles'             => defined( 'PBUR_FILE' ),
+			'Wholesale for WooCommerce'                => defined( 'WWPL_VERSION' ),
+		);
+		return array_keys( array_filter( $known ) );
+	}
+
+	/** Prices come from the store's cart: one of those plugins is active, or the store says it uses another one. */
+	public static function from_cart() {
+		return 'yes' === Potoorder_Settings::get( 'customer_prices' ) && ( 'yes' === Potoorder_Settings::get( 'cart_prices' ) || self::cart_plugins() );
+	}
+
+	/**
+	 * Asks the store's cart for many prices at once: the order's quantities in one cart, and one piece of each in another.
+	 *
+	 * @param array $pairs array( array( product id, quantity in shop units ), ... )
+	 */
+	public static function prefetch( array $pairs, $customer_id ) {
+		$customer_id = (int) $customer_id;
+		if ( ! $customer_id || '' !== self::$problem || ! self::from_cart() || self::staff( $customer_id ) ) {
+			return;
+		}
+		$ask = array( array(), array() );
+		foreach ( $pairs as $p ) {
+			$pid = (int) $p[0];
+			$qty = max( 1.0, (float) $p[1] );
+			foreach ( array( $qty, 1.0 ) as $n => $q ) {
+				$key = $customer_id . '|' . $pid . '|' . $q;
+				if ( $pid && ! array_key_exists( $key, self::$cart ) && ( 0 === $n || 1.0 !== $qty ) ) {
+					$ask[ $n ][ $key ] = array( $pid, $q );
+				}
+			}
+		}
+		foreach ( $ask as $items ) {
+			if ( ! $items ) {
+				continue;
+			}
+			$got = Potoorder_Storefront::prices( array_values( $items ), $customer_id );
+			if ( is_wp_error( $got ) ) {
+				/* translators: 1: price plugin names, 2: technical reason */
+				self::$problem = sprintf( __( 'The customer\'s prices from %1$s could not be read (%2$s), so store prices are shown. Check the prices before creating the order.', 'orderscribe' ), self::cart_source(), $got->get_error_message() );
+				return;
+			}
+			foreach ( array_keys( $items ) as $i => $key ) {
+				self::$cart[ $key ] = isset( $got[ $i ] ) ? $got[ $i ] : null;
+				if ( isset( $got[ $i ] ) && null === $got[ $i ]['price'] && null !== $got[ $i ]['list'] ) {
+					$product = wc_get_product( $items[ $key ][0] );
+					/* translators: 1: product name, 2: price plugin names */
+					self::$problem = sprintf( __( '%1$s has no price for this customer in %2$s. Check the prices before creating the order.', 'orderscribe' ), $product ? $product->get_name() : '', self::cart_source() );
+				}
+			}
+		}
+	}
+
+	private static function cart_source() {
+		$names = self::cart_plugins();
+		return $names ? implode( ', ', $names ) : __( 'the store cart', 'orderscribe' );
+	}
+
+	/** Staff see prices as staff do: the store's cart is never asked as one of them. */
+	private static function staff( $user_id ) {
+		return user_can( $user_id, 'manage_woocommerce' ) || user_can( $user_id, 'edit_posts' );
+	}
+
+	private static function cart_price( WC_Product $product, $customer_id, $qty ) {
+		self::prefetch( array( array( $product->get_id(), $qty ) ), $customer_id );
+		$at  = $customer_id . '|' . $product->get_id() . '|';
+		$row = isset( self::$cart[ $at . $qty ] ) ? self::$cart[ $at . $qty ] : null;
+		$one = isset( self::$cart[ $at . '1' ] ) ? self::$cart[ $at . '1' ] : $row;
+		if ( ! $row || null === $row['price'] || $row['price'] <= 0 ) {
+			return null;
+		}
+		$base = $one && null !== $one['price'] ? $one['price'] : $row['price'];
+		if ( abs( $row['price'] - $row['list'] ) < 0.000001 && abs( $base - $row['list'] ) < 0.000001 ) {
+			return null; // the store price
+		}
+		return self::row( $row['price'], $base, self::cart_source() );
 	}
 
 	private static function has_wwp() {
@@ -101,6 +203,10 @@ class Potoorder_Prices {
 		$own = apply_filters( 'potoorder_customer_price', null, $product, $customer_id, $qty );
 		if ( is_numeric( $own ) && (float) $own > 0 ) {
 			return self::row( $own, $own, __( 'price plugin', 'orderscribe' ) );
+		}
+		if ( self::from_cart() ) {
+			// The cart already holds what every active price plugin does, also Wholesale Prices and B2BKing.
+			return self::cart_price( $product, $customer_id, $qty );
 		}
 		if ( self::has_wwp() ) {
 			$row = self::wwp( $product, $customer_id, $qty );

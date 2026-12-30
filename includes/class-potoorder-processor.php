@@ -153,6 +153,45 @@ class Potoorder_Processor {
 		delete_post_meta( $post_id, '_potoorder_job' );
 	}
 
+	// ---------- the original next to the lines ----------
+
+	/** Days the original stays for a purchase order nobody has approved yet. */
+	const ORIGINAL_DAYS = 30;
+
+	/**
+	 * Keeps the document of an order for the review screen, in the private folder: the straightened picture or PDF
+	 * the lines were read from, or the file as it came. Deleted as soon as the order is created (see drop_original).
+	 */
+	private static function keep_original( $post_id, $path, $name, $file ) {
+		self::drop_original( $post_id );
+		$type  = '';
+		$bytes = '';
+		if ( $file && ! empty( $file['data'] ) ) {
+			$type  = (string) $file['media_type'];
+			$bytes = (string) base64_decode( $file['data'] ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_decode -- the file prepared for the API.
+		} elseif ( $path && is_readable( $path ) ) {
+			$bytes = (string) file_get_contents( $path );
+		}
+		$saved = '' === $bytes ? '' : self::store_bytes( $bytes );
+		if ( '' !== $saved ) {
+			update_post_meta( $post_id, '_potoorder_original', wp_slash( array( 'path' => $saved, 'type' => $type, 'name' => sanitize_file_name( (string) $name ) ) ) );
+		}
+	}
+
+	/** @return array{path:string,type:string,name:string}|null */
+	public static function original( $post_id ) {
+		$o = get_post_meta( $post_id, '_potoorder_original', true );
+		return is_array( $o ) && ! empty( $o['path'] ) && is_readable( $o['path'] ) ? $o : null;
+	}
+
+	public static function drop_original( $post_id ) {
+		$o = get_post_meta( $post_id, '_potoorder_original', true );
+		if ( is_array( $o ) && ! empty( $o['path'] ) ) {
+			wp_delete_file( $o['path'] );
+		}
+		delete_post_meta( $post_id, '_potoorder_original' );
+	}
+
 	/** Daily: files of failed reads older than a week, and files no purchase order refers to (a job that was killed). */
 	public static function sweep() {
 		$keep = array();
@@ -164,6 +203,15 @@ class Potoorder_Processor {
 				self::forget_job( $id );
 			} elseif ( is_array( $job ) && '' !== (string) $job['path'] ) {
 				$keep[ wp_normalize_path( $job['path'] ) ] = true;
+			}
+		}
+		$ids = get_posts( array( 'post_type' => self::CPT, 'post_status' => 'any', 'numberposts' => -1, 'fields' => 'ids', 'meta_key' => '_potoorder_original' ) ); // phpcs:ignore WordPress.DB.SlowDBQuery
+		foreach ( $ids as $id ) {
+			$o = self::original( $id );
+			if ( ! $o || 'review' !== get_post_meta( $id, '_potoorder_status', true ) || get_post_time( 'U', true, $id ) < time() - self::ORIGINAL_DAYS * DAY_IN_SECONDS ) {
+				self::drop_original( $id );
+			} else {
+				$keep[ wp_normalize_path( $o['path'] ) ] = true;
 			}
 		}
 		foreach ( (array) glob( self::queue_dir() . '/*.bin' ) as $f ) {
@@ -240,7 +288,10 @@ class Potoorder_Processor {
 			return self::fail( $post_id, __( 'Nothing to read: no file and no text.', 'orderscribe' ) );
 		}
 
+		// The same id on every try of the same purchase order: the service counts it once.
+		Potoorder_Extractor::set_order( md5( home_url() . '|' . $post_id . '|' . get_post_field( 'post_date_gmt', $post_id ) ) );
 		$po = Potoorder_Extractor::extract( $file, implode( "\n", $context ) );
+		Potoorder_Extractor::set_order( '' );
 		if ( is_wp_error( $po ) ) {
 			if ( Potoorder_Extractor::retriable( $po ) ) {
 				update_post_meta( $post_id, '_potoorder_retry', 1 );
@@ -250,10 +301,15 @@ class Potoorder_Processor {
 		Potoorder_Settings::count_one();
 		update_post_meta( $post_id, '_potoorder_data', wp_slash( wp_json_encode( $po ) ) );
 
+		if ( ! empty( $po['is_purchase_order'] ) && empty( $po['lines'] ) && $file && ! empty( $file['pages'] ) ) {
+			// A blurred photo of an order must not end quietly as "not an order".
+			return self::fail( $post_id, __( 'This looks like an order, but its lines cannot be read. Ask the customer for a sharper photo or the original file, or enter the order by hand.', 'orderscribe' ) );
+		}
 		if ( empty( $po['is_purchase_order'] ) || empty( $po['lines'] ) ) {
 			update_post_meta( $post_id, '_potoorder_status', 'not_po' );
 			return $post_id;
 		}
+		self::keep_original( $post_id, $path, $name, $file );
 
 		$notes    = array();
 		$sender   = self::find_customer( array( $email['from'] ) );
@@ -289,7 +345,9 @@ class Potoorder_Processor {
 			return $post_id;
 		}
 
+		Potoorder_Prices::reset_cache(); // prices of now, also when several orders are read in one go
 		$matches = Potoorder_Matcher::match_all( $po['lines'], $customer_id );
+		Potoorder_Prices::prefetch( self::price_pairs( $po, $matches ), $customer_id );
 		update_post_meta( $post_id, '_potoorder_matches', wp_slash( $matches ) );
 
 		$all_matched = ! in_array( 0, wp_list_pluck( $matches, 'product_id' ), true ) && ! array_column( $matches, 'unit_check' );
@@ -300,6 +358,10 @@ class Potoorder_Processor {
 			$notes[] = __( 'This email failed the sender check (SPF/DKIM/DMARC). It may not come from the address it shows. Check with the customer before creating the order.', 'orderscribe' );
 		} elseif ( 'email' === $source && 'pass' !== $email['auth'] ) {
 			$notes[] = __( 'The mail server recorded no sender check (SPF/DKIM/DMARC) for this email, so it is not known whether it really comes from the address it shows. Check it before creating the order.', 'orderscribe' );
+		}
+		$doubt = empty( $po['doubt'] ) ? '' : (string) $po['doubt'];
+		if ( '' !== $doubt ) {
+			array_unshift( $notes, $doubt );
 		}
 		$currency = self::currency_problem( $po );
 		if ( $currency ) {
@@ -313,10 +375,14 @@ class Potoorder_Processor {
 		if ( $prices ) {
 			$notes[] = $prices;
 		}
+		$unread = Potoorder_Prices::problem();
+		if ( '' !== $unread ) {
+			$notes[] = $unread;
+		}
 		if ( $notes ) {
 			update_post_meta( $post_id, '_potoorder_error', wp_slash( implode( ' ', $notes ) ) );
 		}
-		if ( $all_matched && $trusted && ! $currency && ! $short && ! $prices && 'yes' === Potoorder_Settings::get( 'auto_create' ) ) {
+		if ( $all_matched && $trusted && '' === $doubt && ! $currency && ! $short && ! $prices && '' === $unread && 'yes' === Potoorder_Settings::get( 'auto_create' ) ) {
 			$order_id = self::create_order( $post_id );
 			if ( is_wp_error( $order_id ) ) {
 				return self::fail( $post_id, $order_id->get_error_message() );
@@ -467,6 +533,20 @@ class Potoorder_Processor {
 		return $short ? sprintf( __( 'Not enough stock for: %s.', 'orderscribe' ), implode( ', ', $short ) ) : '';
 	}
 
+	/** Product and quantity in shop units of every matched line, so their prices are asked for in one go. */
+	public static function price_pairs( array $po, array $matches, array $qtys = array() ) {
+		$out = array();
+		foreach ( isset( $po['lines'] ) ? (array) $po['lines'] : array() as $i => $line ) {
+			$m   = isset( $matches[ $i ] ) ? (array) $matches[ $i ] : array();
+			$pid = ! empty( $m['product_id'] ) ? (int) $m['product_id'] : ( ! empty( $m['suggest'] ) ? (int) $m['suggest'] : 0 );
+			$qty = ! empty( $qtys[ $i ] ) ? (float) $qtys[ $i ] : ( ! empty( $m['qty'] ) ? (float) $m['qty'] : max( 1, (float) $line['quantity'] ) );
+			if ( $pid ) {
+				$out[] = array( $pid, $qty );
+			}
+		}
+		return $out;
+	}
+
 	/** A sentence naming the lines whose buyer's price differs from what this customer pays, else ''. */
 	private static function price_disputes( array $po, array $matches, $customer_id ) {
 		$diff = array();
@@ -559,6 +639,10 @@ class Potoorder_Processor {
 		$currency_ok  = '' === self::currency_problem( $po );
 		$use_po_price = 'po' === Potoorder_Settings::get( 'price_source' ) && $currency_ok;
 		$price_from  = array();
+		$price_asked = false;
+		if ( ! $use_po_price ) {
+			Potoorder_Prices::prefetch( self::price_pairs( $po, $matches, $qtys ), $customer_id );
+		}
 		foreach ( $po['lines'] as $i => $line ) {
 			$product = wc_get_product( $matches[ $i ]['product_id'] );
 			if ( ! $product ) {
@@ -577,7 +661,11 @@ class Potoorder_Processor {
 			if ( $use_po_price && isset( $line['unit_price'] ) && is_numeric( $line['unit_price'] ) ) {
 				// The buyer's line total stays the same when pieces were turned into packs, and follows a person's number.
 				$ours  = ! empty( $matches[ $i ]['qty'] ) ? (float) $matches[ $i ]['qty'] : (float) $line['quantity'];
-				$price = abs( $qty - $ours ) < 0.000001 ? null : Potoorder_Prices::unit_price( $product, $customer_id, $qty );
+				$price = null;
+				if ( abs( $qty - $ours ) >= 0.000001 ) {
+					$price       = Potoorder_Prices::unit_price( $product, $customer_id, $qty );
+					$price_asked = true;
+				}
 				$args['subtotal'] = $args['total'] = Potoorder_Prices::po_line_total( $line, $qty, $ours, $product->get_name(), $price );
 			} else {
 				// WooCommerce itself would charge the list price here: a wholesale customer pays their own.
@@ -616,6 +704,9 @@ class Potoorder_Processor {
 			/* translators: %s: price plugin names */
 			$note .= "\n" . sprintf( __( 'Customer prices from %s.', 'orderscribe' ), implode( ', ', array_keys( $price_from ) ) );
 		}
+		if ( ( ! $use_po_price || $price_asked ) && '' !== Potoorder_Prices::problem() ) {
+			$note .= "\n" . Potoorder_Prices::problem();
+		}
 		if ( ! $currency_ok ) {
 			$note .= "\n" . self::currency_problem( $po );
 		}
@@ -634,6 +725,7 @@ class Potoorder_Processor {
 		update_post_meta( $post_id, '_potoorder_order_id', $order->get_id() );
 		update_post_meta( $post_id, '_potoorder_status', 'created' );
 		delete_post_meta( $post_id, '_potoorder_error' );
+		self::drop_original( $post_id );
 		return $order->get_id();
 	}
 }

@@ -225,6 +225,17 @@ class Potoorder_Matcher {
 			}
 		}
 
+		// A barcode on the order (EAN, UPC, GTIN) finds the product by WooCommerce's own barcode field (WooCommerce 9.1+).
+		foreach ( $codes as $code ) {
+			$digits = preg_replace( '/[\s-]/', '', $code );
+			if ( preg_match( '/^(\d{8}|\d{12,14})$/', $digits ) && function_exists( 'wc_get_product_id_by_global_unique_id' ) ) {
+				$id = (int) wc_get_product_id_by_global_unique_id( $digits );
+				if ( $id && self::orderable( $id ) ) {
+					return array( 'product_id' => $id, 'score' => 100, 'how' => 'barcode' );
+				}
+			}
+		}
+
 		$alias_texts = array_merge( $codes, array( isset( $line['description'] ) ? $line['description'] : '' ) );
 		foreach ( $alias_texts as $t ) {
 			$id = Potoorder_Settings::find_alias( $customer_id, $t );
@@ -551,8 +562,20 @@ class Potoorder_Matcher {
 	private static function match_lines( array $lines, $customer_id ) {
 		$matches = array();
 		$open    = array();
+		$found   = array();
+		$ask     = array();
+		// Finding the product looks only at size, colour and fit; prices are asked for once, for all found products.
+		self::$customer = 0;
 		foreach ( $lines as $i => $line ) {
-			$m = self::match_line( $line, $customer_id );
+			$found[ $i ] = self::match_line( $line, $customer_id );
+			if ( $found[ $i ]['product_id'] ) {
+				$ask[] = array( $found[ $i ]['product_id'], 1 );
+			}
+		}
+		self::$customer = (int) $customer_id;
+		Potoorder_Prices::prefetch( $ask, $customer_id );
+		foreach ( $lines as $i => $line ) {
+			$m = $found[ $i ];
 			if ( $m['product_id'] ) {
 				$m['qty']  = (float) $line['quantity'];
 				$m['warn'] = self::check( $line, $m['product_id'] );
@@ -584,6 +607,11 @@ class Potoorder_Matcher {
 			}
 			return $matches;
 		}
+		$ask = array();
+		foreach ( $picks as $pk ) {
+			$ask[] = array( (int) $pk['product_id'], 1 );
+		}
+		Potoorder_Prices::prefetch( $ask, $customer_id );
 		foreach ( $picks as $i => $pk ) {
 			$m = $matches[ $i ];
 			if ( $m['product_id'] ) {

@@ -3,8 +3,8 @@
  * Scanned pages and photos: straightened and made smaller before the model reads them.
  *
  * Why: on a page tilted ~6 degrees the model took item codes from the next row (2026-11-13 test, 22 of 25
- * lines on that page), and a long scan passed the service's 8 MB file limit. A scan PDF that is only JPEG
- * pictures (most office scanners) is rebuilt from its own pictures, each turned straight and kept to at most
+ * lines on that page), and a long scan passed the service's 8 MB file limit. A scan PDF whose pages are only
+ * pictures (most office scanners, also with hidden OCR text) is rebuilt from its own pictures, each turned straight and kept to at most
  * MAX_EDGE pixels, about what the model looks at anyway. Anything else (text PDFs, other picture formats,
  * no GD) is sent as it is.
  *
@@ -35,6 +35,88 @@ class Potoorder_Scan {
 	 * @var array{pages:array,why:string}
 	 */
 	private static $done = array( 'pages' => array(), 'why' => '' );
+
+	/** The straightened pages of the last pdf() or image() call, as JPEG bytes: each is read as one picture. */
+	private static $jpegs = array();
+
+	/** True when the last PDF has its text as text on every page (no scanned page in it). */
+	private static $digital = false;
+
+	/** Share of the page height in each half of halves(): together they overlap by 12 %. */
+	const HALF = 0.56;
+
+	/** From this many pixels a picture in a PDF can be a scanned page and not a logo. */
+	const PAGE_PIXELS = 500000;
+
+	/** This many pieces or characters of visible text are the page itself; a stamp ("Scanned with ...") has a line or two. */
+	const MIN_PIECES = 30;
+	const MIN_CHARS  = 300;
+
+	/**
+	 * Share of the page. A page with one picture of BIG_PICTURE or with pictures of ALL_PICTURES together is not called
+	 * digital: the order may stand in the picture (a screenshot in a letter). LOGO: up to here a little text is enough.
+	 * BACKGROUND: letter paper stored as a picture, when the text is drawn on top of it.
+	 */
+	const LOGO         = 0.1;
+	const BIG_PICTURE  = 0.15;
+	const ALL_PICTURES = 0.5;
+	const BACKGROUND   = 0.85;
+
+	/** Unpacked drawing commands of one page or form, and drawing commands followed in one PDF: cheap hosting has little of both. */
+	const MAX_CODE = 8388608;
+	const MAX_STEPS = 400000;
+
+	/** Drawing commands that may still be followed in this PDF. */
+	private static $steps = 0;
+
+	public static function pages() {
+		return self::$jpegs;
+	}
+
+	public static function digital() {
+		return self::$digital;
+	}
+
+	/**
+	 * A page cut across into two overlapping halves, each a little enlarged: the second look at the same page.
+	 *
+	 * @param string $jpeg one page from pages()
+	 * @return array{0:string,1:string}|null top and bottom half as JPEG bytes
+	 */
+	public static function halves( $jpeg ) {
+		$im = self::available() ? @imagecreatefromstring( $jpeg ) : false; // phpcs:ignore WordPress.PHP.NoSilencedErrors -- an unreadable picture only returns false.
+		if ( ! $im ) {
+			return null;
+		}
+		$w   = imagesx( $im );
+		$h   = imagesy( $im );
+		$cut = (int) ( $h * self::HALF );
+		$out = array();
+		foreach ( array( 0, $h - $cut ) as $y ) {
+			$half = imagecrop( $im, array( 'x' => 0, 'y' => $y, 'width' => $w, 'height' => $cut ) );
+			$big  = $half ? self::resize( $half, (int) ( $w * 1.4 ), (int) ( $cut * 1.4 ) ) : false;
+			if ( ! $big ) {
+				return null;
+			}
+			ob_start();
+			imagejpeg( $big, null, 88 );
+			$out[] = (string) ob_get_clean();
+			imagedestroy( $half );
+			imagedestroy( $big );
+		}
+		imagedestroy( $im );
+		return $out;
+	}
+
+	/**
+	 * A picture in another size. Not imagescale( IMG_BICUBIC ): on servers whose PHP uses the system's libgd it
+	 * returns false (seen with libgd 2.3.3), and the pages must look the same to the model on every server.
+	 */
+	private static function resize( $im, $w, $h ) {
+		$out = imagecreatetruecolor( $w, $h );
+		imagecopyresampled( $out, $im, 0, 0, 0, 0, $w, $h, imagesx( $im ), imagesy( $im ) );
+		return $out;
+	}
 
 	/** True when this server can turn pictures (PHP GD). */
 	public static function available() {
@@ -113,21 +195,14 @@ class Potoorder_Scan {
 	 * @return string|null
 	 */
 	public static function pdf( $pdf ) {
-		self::$done = array( 'pages' => array(), 'why' => '' );
-		if ( ! self::available() ) {
-			return self::why( __( 'this server has no PHP GD', 'orderscribe' ) );
-		}
+		self::$done    = array( 'pages' => array(), 'why' => '' );
+		self::$jpegs   = array();
+		self::$digital = false;
 		if ( 0 !== strpos( $pdf, '%PDF' ) ) {
 			return self::why( __( 'not a PDF', 'orderscribe' ) );
 		}
-		// Text, fonts, compressed object lists or encryption: not a plain picture scan, or not readable here.
-		if ( false !== strpos( $pdf, '/Font' ) ) {
-			return self::why( __( 'the PDF has text, it is read as it is', 'orderscribe' ) );
-		}
-		foreach ( array( '/ObjStm', '/Encrypt', '/XRefStm' ) as $no ) {
-			if ( false !== strpos( $pdf, $no ) ) {
-				return self::why( __( 'this PDF layout cannot be rebuilt here', 'orderscribe' ) );
-			}
+		if ( false !== strpos( $pdf, '/Encrypt' ) ) {
+			return self::why( __( 'this PDF layout cannot be rebuilt here', 'orderscribe' ) );
 		}
 		$objects = self::objects( $pdf );
 		if ( ! preg_match_all( '/\/Root\s+(\d+)\s+0\s+R/', $pdf, $roots ) ) {
@@ -141,13 +216,39 @@ class Potoorder_Scan {
 		if ( ! self::page_list( $objects, (int) $m[1], $pages, 0 ) || ! $pages || count( $pages ) > 300 ) {
 			return self::why( __( 'this PDF layout cannot be rebuilt here', 'orderscribe' ) );
 		}
-		$jpegs = array();
+		// What is on each page: real text, only a picture (a scan, also one with hidden OCR text under it), or both.
+		self::$steps = self::MAX_STEPS;
+		$digital     = true;
+		$written     = 0;
+		$jpegs       = array();
 		foreach ( $pages as $page ) {
-			$jpeg = self::page_jpeg( $objects, $page );
+			$text    = self::page_text( $objects, $page );
+			$picture = self::page_pictures( $objects, $page['dict'] );
+			$empty   = $text['known'] && ! $text['shown'] && ! $text['draws'] && $text['lines'] <= 20;
+			// An empty page between written ones changes nothing; between scans it leaves the whole file as it is.
+			$digital  = $digital && ( $text['digital'] || $empty );
+			$written += $text['digital'] ? 1 : 0;
+			// A scan stamped by an app ("Scanned with ...") has a line or two of real text; an order has many.
+			$jpeg = null === $jpegs || $text['shown'] > 3 || $text['chars'] >= 100 || ! $text['known'] || 1 !== $picture['big'] || $picture['other'] ? null : self::page_jpeg( $objects, $picture['num'], $page['rotate'] );
 			if ( null === $jpeg ) {
-				return self::why( __( 'a page is not a single JPEG picture', 'orderscribe' ) );
+				$jpegs = null;
+			} else {
+				$jpegs[] = $jpeg;
 			}
-			$jpegs[] = $jpeg;
+			if ( ! $digital && null === $jpegs ) {
+				break; // neither: the rest of the pages cannot change that
+			}
+		}
+		$digital       = $digital && $written;
+		self::$digital = $digital;
+		if ( $digital ) {
+			return self::why( __( 'the PDF has text, it is read as it is', 'orderscribe' ) );
+		}
+		if ( ! self::available() ) {
+			return self::why( __( 'this server has no PHP GD', 'orderscribe' ) );
+		}
+		if ( null === $jpegs ) {
+			return self::why( __( 'a page is not a single JPEG picture', 'orderscribe' ) );
 		}
 		$out = array();
 		foreach ( $jpegs as $i => $jpeg ) {
@@ -156,9 +257,365 @@ class Potoorder_Scan {
 				self::$done['pages'] = array();
 				return self::why( __( 'a page picture cannot be opened here', 'orderscribe' ) );
 			}
-			$out[] = $fixed;
+			$out[]        = $fixed;
+			$jpegs[ $i ] = null; // the straightened copy replaces it: a long scan must fit the PHP memory limit
 		}
+		self::$jpegs = array_column( $out, 'data' );
 		return self::build( $out );
+	}
+
+	/**
+	 * A stream's bytes after its filters, or null when a filter is not known here. JPEG data stays as it is.
+	 *
+	 * @param int $max more unpacked bytes than this are null too (0 = no limit)
+	 */
+	private static function stream( array $objects, $num, $max = 0 ) {
+		$d = self::dict( $objects, $num );
+		$p = null === $d ? false : strpos( $objects[ $num ], "\0STREAM\0" );
+		if ( false === $p ) {
+			return null;
+		}
+		$data = substr( $objects[ $num ], $p + 8 );
+		if ( ! preg_match( '/\/Filter\s*(\[[^\]]*\]|\/\w+)/', $d, $f ) ) {
+			return $max && strlen( $data ) > $max ? null : $data;
+		}
+		preg_match_all( '/\/(\w+)/', $f[1], $names );
+		foreach ( $names[1] as $name ) {
+			if ( 'DCTDecode' === $name ) {
+				return $data;
+			}
+			if ( 'ASCII85Decode' === $name ) { // ReportLab, Apache FOP, Oracle and others write their pages this way
+				$data = self::ascii85( $data );
+				continue;
+			}
+			if ( 'FlateDecode' !== $name || ! function_exists( 'gzuncompress' ) ) {
+				return null;
+			}
+			$data = $max ? @gzuncompress( $data, $max ) : @gzuncompress( $data ); // phpcs:ignore WordPress.PHP.NoSilencedErrors -- broken or too long data only returns false.
+			if ( false === $data ) {
+				return null;
+			}
+		}
+		return $data;
+	}
+
+	/** "ASCII85" text back to bytes: five letters are four bytes, "z" is four zeros, "~>" ends it. */
+	private static function ascii85( $s ) {
+		$end = strpos( $s, '~>' );
+		$s   = str_replace( 'z', '!!!!!', preg_replace( '/^\s*<~|\s+/', '', false === $end ? $s : substr( $s, 0, $end ) ) );
+		$pad = ( 5 - strlen( $s ) % 5 ) % 5;
+		$s  .= str_repeat( 'u', $pad );
+		$out = '';
+		foreach ( str_split( $s, 20000 ) as $part ) { // in pieces: an array of all letters would take 16 times their size
+			$c = unpack( 'C*', $part );
+			$n = count( $c );
+			for ( $i = 1; $i + 4 <= $n; $i += 5 ) {
+				$out .= pack( 'N', ( ( ( ( ( $c[ $i ] - 33 ) * 85 + $c[ $i + 1 ] - 33 ) * 85 + $c[ $i + 2 ] - 33 ) * 85 + $c[ $i + 3 ] - 33 ) * 85 + $c[ $i + 4 ] - 33 ) & 0xFFFFFFFF );
+			}
+		}
+		return $pad ? (string) substr( $out, 0, -$pad ) : $out;
+	}
+
+	/** The /Resources dictionary text of a page or form (inherited ones are not followed: '' then). */
+	private static function resources( array $objects, $dict ) {
+		if ( preg_match( '/\/Resources\s+(\d+)\s+0\s+R/', $dict, $r ) ) {
+			return (string) self::dict( $objects, (int) $r[1] );
+		}
+		return $dict;
+	}
+
+	/** What a page's /XObject list names: name => object number. */
+	private static function xobjects( array $objects, $dict ) {
+		$res = self::resources( $objects, $dict );
+		if ( ! preg_match( '/\/XObject\s*(<<.*?>>|(\d+)\s+0\s+R)/s', $res, $x ) ) {
+			return array();
+		}
+		$list = empty( $x[2] ) ? $x[1] : (string) self::dict( $objects, (int) $x[2] );
+		preg_match_all( '/\/([^\s\/<>\[\]()]+)\s+(\d+)\s+0\s+R/', $list, $refs );
+		return array_combine( $refs[1], array_map( 'intval', $refs[2] ) );
+	}
+
+	/** Names of the graphics settings (/ExtGState) that make what is drawn see-through: another way to hide OCR text. */
+	private static function see_through( array $objects, $dict ) {
+		$res = self::resources( $objects, $dict );
+		$at  = strpos( $res, '/ExtGState' );
+		if ( false === $at ) {
+			return array();
+		}
+		$list = (string) substr( $res, $at + 10 );
+		if ( preg_match( '/^\s*(\d+)\s+0\s+R/', $list, $r ) ) {
+			$list = (string) self::dict( $objects, (int) $r[1] );
+		}
+		$out = array();
+		preg_match_all( '/\/([^\s\/<>\[\]()]+)\s*(?:(\d+)\s+0\s+R|<<([^<>]*)>>)/', $list, $refs, PREG_SET_ORDER );
+		foreach ( $refs as $r ) {
+			$d = '' !== $r[2] ? (string) self::dict( $objects, (int) $r[2] ) : $r[3];
+			if ( preg_match( '/\/ca\s+([\d.]+)/', $d, $ca ) ) {
+				$out[ $r[1] ] = (float) $ca[1] < 0.05;
+			}
+		}
+		return $out;
+	}
+
+	/** The largest picture a page can draw as a fill pattern (PowerPoint and browsers do), as a share of the page. */
+	private static function pattern_picture( array $objects, $dict, array $box ) {
+		$res = self::resources( $objects, $dict );
+		if ( ! preg_match( '/\/Pattern\s*(<<.*?>>|(\d+)\s+0\s+R)/s', $res, $x ) ) {
+			return 0.0;
+		}
+		$most = 0.0;
+		preg_match_all( '/\/[^\s\/<>\[\]()]+\s+(\d+)\s+0\s+R/', empty( $x[2] ) ? $x[1] : (string) self::dict( $objects, (int) $x[2] ), $refs );
+		foreach ( $refs[1] as $num ) {
+			$d = (string) self::dict( $objects, (int) $num );
+			if ( false === strpos( $d, '/XObject' ) || ! preg_match( '/\/PatternType\s+1\b/', $d ) || ! preg_match( '/\/BBox\s*\[([^\]]+)\]/', $d, $b ) ) {
+				continue;
+			}
+			$b    = array_map( 'floatval', preg_split( '/\s+/', trim( $b[1] ) ) );
+			$m    = preg_match( '/\/Matrix\s*\[([^\]]+)\]/', $d, $n ) ? array_map( 'floatval', preg_split( '/\s+/', trim( $n[1] ) ) ) : array( 1, 0, 0, 1, 0, 0 );
+			$area = 4 === count( $b ) && 6 === count( $m ) ? abs( ( $b[2] - $b[0] ) * ( $b[3] - $b[1] ) * ( $m[0] * $m[3] - $m[1] * $m[2] ) ) : INF;
+			$most = max( $most, $area / max( 1, ( $box[2] - $box[0] ) * ( $box[3] - $box[1] ) ) );
+		}
+		return $most;
+	}
+
+	/**
+	 * What a page shows: pieces and characters of visible text, and how much of the page pictures cover.
+	 *
+	 * 'digital' is true only when the text is the page: no picture is so big that the order could stand in it, unless
+	 * enough text is drawn on top of a picture of the whole page (letter paper). 'known' is false when a part of the page
+	 * cannot be opened here; such a page is never digital.
+	 *
+	 * @param array $page one entry of page_list()
+	 * @return array{shown:int,chars:float,draws:int,lines:int,known:bool,digital:bool}
+	 */
+	private static function page_text( array $objects, array $page ) {
+		$nums = array();
+		if ( preg_match( '/\/Contents\s*(\[[^\]]*\]|\d+\s+0\s+R)/', $page['dict'], $c ) ) {
+			preg_match_all( '/(\d+)\s+0\s+R/', $c[1], $refs );
+			foreach ( $refs[1] as $num ) {
+				// "/Contents 5 0 R" may name a list of streams instead of one.
+				$d = self::dict( $objects, (int) $num );
+				if ( null !== $d && false === strpos( $objects[ (int) $num ], "\0STREAM\0" ) && preg_match_all( '/(\d+)\s+0\s+R/', $d, $more ) ) {
+					$nums = array_merge( $nums, array_map( 'intval', $more[1] ) );
+				} else {
+					$nums[] = (int) $num;
+				}
+			}
+		}
+		$s = array(
+			'shown'   => 0,
+			'chars'   => 0.0,
+			'draws'   => 0,
+			'lines'   => 0,
+			'known'   => true,
+			'cover'   => 0.0, // all pictures together
+			'largest' => 0.0,
+			'under'   => 0.0, // characters drawn before the last big picture: they may be hidden under it
+			'seen'    => array(),
+			'box'     => $page['box'],
+		);
+		$g = array( 'm' => array( 1, 0, 0, 1, 0, 0 ), 'mode' => 0, 'clear' => false );
+		$q = array();
+		foreach ( $nums as $num ) {
+			$code = self::stream( $objects, $num, self::MAX_CODE );
+			if ( null === $code ) {
+				$s['known'] = false;
+				continue;
+			}
+			self::paint( $objects, $page['dict'], $code, $s, $g, $q, 0 );
+		}
+		// A page drawn as lines and curves (text turned into outlines) is not a scan even without text.
+		$s['known'] = $s['known'] && self::$steps > 0 && self::pattern_picture( $objects, $page['dict'], $page['box'] ) < self::BIG_PICTURE;
+		$drawn      = $s['lines'] > 300;
+		$enough     = $s['shown'] >= self::MIN_PIECES || $s['chars'] >= self::MIN_CHARS;
+		if ( $s['largest'] >= self::BIG_PICTURE || $s['cover'] >= self::ALL_PICTURES ) {
+			$digital = $s['largest'] >= self::BACKGROUND && $s['chars'] - $s['under'] >= self::MIN_CHARS;
+		} else {
+			$digital = $enough || ( $s['shown'] > 0 && $s['cover'] < self::LOGO && ! $drawn );
+		}
+		return array(
+			'shown'   => $s['shown'],
+			'chars'   => $s['chars'],
+			'draws'   => $s['draws'],
+			'lines'   => $s['lines'],
+			'known'   => $s['known'] && ! $drawn,
+			'digital' => $digital && $s['known'],
+		);
+	}
+
+	/**
+	 * Follows the drawing commands of a page or form. Only what decides is read: text, pictures and where they lie, and the
+	 * settings that hide text. Text in rendering mode 3 is invisible: the search layer a scanner's OCR puts under the picture.
+	 *
+	 * @param string $dict  the page or form the commands belong to (for its /Resources)
+	 * @param array  $s     what was seen so far, see page_text()
+	 * @param array  $g     current settings: 'm' placement, 'mode' of text, 'clear' = see-through
+	 * @param array  $q     settings put aside with "q"
+	 */
+	private static function paint( array $objects, $dict, $code, array &$s, array &$g, array &$q, $depth ) {
+		$list  = self::xobjects( $objects, $dict );
+		$clear = self::see_through( $objects, $dict );
+		$len   = strlen( $code );
+		$text  = 0; // characters in the strings waiting for a "show" command
+		$at    = 0;
+		$s['lines'] += (int) preg_match_all( '/\s(?:c|l|re)\s/', $code );
+		// A command stands between spaces or brackets; "/Tj" is a name.
+		$next = '/[(%]|<(?!<)|(?<![^\s\[\]<>()])(?:T[jJr]|[qQ]|cm|gs|Do|sh|B(?:DC|I)|[\'"])(?![^\s\[\]<>()\/%])/';
+		while ( $at < $len && preg_match( $next, $code, $m, PREG_OFFSET_CAPTURE, $at ) ) {
+			if ( --self::$steps <= 0 ) {
+				return; // a drawing with more commands than any order has
+			}
+			$op = $m[0][0];
+			$p  = $m[0][1];
+			$at = $p + strlen( $op );
+			switch ( $op ) {
+				case '(': // a string, with brackets and escapes inside
+					for ( $deep = 1; $deep && $at < $len; ) {
+						$plain = strcspn( $code, '()\\', $at );
+						$text += $plain;
+						$at   += $plain;
+						$c     = $at < $len ? $code[ $at ] : '';
+						$at   += '\\' === $c ? 2 : 1;
+						$deep += '(' === $c ? 1 : ( ')' === $c ? -1 : 0 );
+					}
+					break;
+				case '<': // <0012>: most often two bytes for a character
+					$n     = strcspn( $code, '>', $at );
+					$text += $n / 4;
+					$at   += $n + 1;
+					break;
+				case '%':
+					$at += strcspn( $code, "\r\n", $at );
+					break;
+				case 'Tj':
+				case 'TJ':
+				case "'":
+				case '"':
+					if ( $text > 0 && 3 !== $g['mode'] && ! $g['clear'] ) {
+						++$s['shown'];
+						$s['chars'] += $text;
+					}
+					$text = 0;
+					break;
+				case 'BDC':
+					$text = 0; // its strings describe the text, they are not shown
+					break;
+				case 'Tr':
+					$g['mode'] = preg_match( '/([0-7])\s+$/', substr( $code, max( 0, $p - 8 ), min( 8, $p ) ), $n ) ? (int) $n[1] : $g['mode'];
+					break;
+				case 'q':
+					if ( count( $q ) < 1000 ) {
+						$q[] = $g;
+					}
+					break;
+				case 'Q':
+					$g = $q ? array_pop( $q ) : $g;
+					break;
+				case 'gs':
+					$name       = self::name_before( $code, $p );
+					$g['clear'] = isset( $clear[ $name ] ) ? $clear[ $name ] : $g['clear'];
+					break;
+				case 'cm':
+					if ( preg_match( '/([-+.\d]+)\s+([-+.\d]+)\s+([-+.\d]+)\s+([-+.\d]+)\s+([-+.\d]+)\s+([-+.\d]+)\s+$/', substr( $code, max( 0, $p - 200 ), min( 200, $p ) ), $n ) ) {
+						$g['m'] = self::placed( array_slice( $n, 1 ), $g['m'] );
+					} else {
+						$s['known'] = false;
+					}
+					break;
+				case 'sh':
+					++$s['draws'];
+					break;
+				case 'BI': // a picture written straight into the page
+					self::cover( $s, $g['m'], '' );
+					$at = preg_match( '/\sEI(?=\s|$)/', $code, $n, PREG_OFFSET_CAPTURE, $at ) ? $n[0][1] + 3 : $len;
+					break;
+				case 'Do':
+					$name = self::name_before( $code, $p );
+					$num  = isset( $list[ $name ] ) ? $list[ $name ] : 0;
+					$d    = $num ? (string) self::dict( $objects, $num ) : '';
+					if ( preg_match( '/\/Subtype\s*\/Image\b/', $d ) ) {
+						self::cover( $s, $g['m'], $num );
+					} elseif ( preg_match( '/\/Subtype\s*\/Form\b/', $d ) ) {
+						$form = $depth < 5 ? self::stream( $objects, $num, self::MAX_CODE ) : null;
+						if ( null === $form ) {
+							$s['known'] = false;
+							break;
+						}
+						$inner = $g;
+						$aside = array();
+						if ( preg_match( '/\/Matrix\s*\[([^\]]+)\]/', $d, $n ) ) {
+							$n = preg_split( '/\s+/', trim( $n[1] ) );
+							if ( 6 === count( $n ) ) {
+								$inner['m'] = self::placed( $n, $g['m'] );
+							}
+						}
+						self::paint( $objects, false === strpos( $d, '/Resources' ) ? $dict : $d, $form, $s, $inner, $aside, $depth + 1 );
+					} else {
+						++$s['draws'];
+						$s['known'] = false; // it draws something that is not found here
+					}
+					break;
+			}
+		}
+	}
+
+	/** The name in front of a command: "/Im0 Do" -> "Im0". */
+	private static function name_before( $code, $p ) {
+		return preg_match( '/\/([^\s\/<>\[\]()]+)\s*$/', substr( $code, max( 0, $p - 130 ), min( 130, $p ) ), $n ) ? $n[1] : '';
+	}
+
+	/** A placement inside another one (the PDF matrix product). */
+	private static function placed( array $a, array $b ) {
+		$a = array_map( 'floatval', $a );
+		return array(
+			$a[0] * $b[0] + $a[1] * $b[2],
+			$a[0] * $b[1] + $a[1] * $b[3],
+			$a[2] * $b[0] + $a[3] * $b[2],
+			$a[2] * $b[1] + $a[3] * $b[3],
+			$a[4] * $b[0] + $a[5] * $b[2] + $b[4],
+			$a[4] * $b[1] + $a[5] * $b[3] + $b[5],
+		);
+	}
+
+	/** Adds a picture drawn at this placement: the share of the page it covers. */
+	private static function cover( array &$s, array $m, $num ) {
+		++$s['draws'];
+		$x     = array( $m[4], $m[4] + $m[0], $m[4] + $m[2], $m[4] + $m[0] + $m[2] );
+		$y     = array( $m[5], $m[5] + $m[1], $m[5] + $m[3], $m[5] + $m[1] + $m[3] );
+		$box   = $s['box'];
+		$w     = max( 0, min( max( $x ), $box[2] ) - max( min( $x ), $box[0] ) );
+		$h     = max( 0, min( max( $y ), $box[3] ) - max( min( $y ), $box[1] ) );
+		$share = $w * $h / max( 1, ( $box[2] - $box[0] ) * ( $box[3] - $box[1] ) );
+		$key   = $num . ':' . round( $m[4] ) . ':' . round( $m[5] );
+		if ( isset( $s['seen'][ $key ] ) ) {
+			return; // drawn twice in the same place (a shadow, a second clipping)
+		}
+		$s['seen'][ $key ] = true;
+		$s['cover']       += $share;
+		$s['largest']      = max( $s['largest'], $share );
+		if ( $share >= self::BIG_PICTURE ) {
+			$s['under'] = $s['chars'];
+		}
+	}
+
+	/** Pictures on a page: how many are big enough to be the page itself, its number, and whether one cannot be judged. */
+	private static function page_pictures( array $objects, $dict ) {
+		$out = array( 'big' => 0, 'num' => 0, 'other' => false );
+		foreach ( self::xobjects( $objects, $dict ) as $num ) {
+			$d = (string) self::dict( $objects, $num );
+			if ( ! preg_match( '/\/Subtype\s*\/Image\b/', $d ) ) {
+				continue;
+			}
+			$w = preg_match( '/\/Width\s+(\d+)/', $d, $m ) ? (int) $m[1] : 0;
+			$h = preg_match( '/\/Height\s+(\d+)/', $d, $m ) ? (int) $m[1] : 0;
+			if ( $w * $h >= self::PAGE_PIXELS || ! $w || ! $h ) {
+				++$out['big'];
+				$out['num'] = $num;
+			} else {
+				$out['other'] = true; // a page built from pieces: sent as it is
+			}
+		}
+		return $out;
 	}
 
 	/**
@@ -170,11 +627,16 @@ class Potoorder_Scan {
 	 * @return string|null
 	 */
 	public static function image( $bytes, $exif = true ) {
-		self::$done = array( 'pages' => array(), 'why' => '' );
+		self::$done    = array( 'pages' => array(), 'why' => '' );
+		self::$jpegs   = array();
+		self::$digital = false;
 		if ( ! self::available() ) {
 			return self::why( __( 'this server has no PHP GD', 'orderscribe' ) );
 		}
 		$fixed = self::straighten( $bytes, 0, $exif ? self::exif_turn( $bytes ) : 0 );
+		if ( $fixed ) {
+			self::$jpegs = array( $fixed['data'] );
+		}
 		return $fixed ? $fixed['data'] : self::why( __( 'the picture cannot be opened here', 'orderscribe' ) );
 	}
 
@@ -220,6 +682,7 @@ class Potoorder_Scan {
 	/** Every "n 0 obj ... endobj" of the file, by number (the last one wins, as in an updated PDF). */
 	private static function objects( $pdf ) {
 		$objects = array();
+		$where   = array();
 		$at      = 0;
 		while ( preg_match( '/(\d+)\s+(\d+)\s+obj\b/', $pdf, $m, PREG_OFFSET_CAPTURE, $at ) ) {
 			$start = $m[0][1] + strlen( $m[0][0] );
@@ -229,21 +692,47 @@ class Potoorder_Scan {
 				break;
 			}
 			$objects[ $num ] = $body['text'];
+			$where[ $num ]   = $start;
 			$at              = $body['end'];
+		}
+		// PDF 1.5: small objects packed together in a compressed stream ("/ObjStm"). Here too the copy later in the file
+		// wins: the page list before an update lacks the pages added by it.
+		$place = $where;
+		asort( $place );
+		foreach ( $place as $num => $start ) {
+			$d = self::dict( $objects, $num );
+			if ( null === $d || ! preg_match( '/\/Type\s*\/ObjStm\b/', $d ) || ! preg_match( '/\/N\s+(\d+)/', $d, $n ) || ! preg_match( '/\/First\s+(\d+)/', $d, $first ) ) {
+				continue;
+			}
+			$data = self::stream( $objects, $num, 2 * self::MAX_CODE );
+			if ( null === $data ) {
+				continue;
+			}
+			$head = preg_split( '/\s+/', trim( substr( $data, 0, (int) $first[1] ) ) );
+			for ( $i = 0; $i < (int) $n[1] && isset( $head[ 2 * $i + 1 ] ); $i++ ) {
+				$from = (int) $first[1] + (int) $head[ 2 * $i + 1 ];
+				$to   = isset( $head[ 2 * $i + 3 ] ) ? (int) $first[1] + (int) $head[ 2 * $i + 3 ] : strlen( $data );
+				$id   = (int) $head[ 2 * $i ];
+				if ( ! isset( $where[ $id ] ) || $where[ $id ] < $start ) {
+					$objects[ $id ] = substr( $data, $from, max( 0, $to - $from ) );
+					$where[ $id ]   = $start;
+				}
+			}
 		}
 		return $objects;
 	}
 
 	/** One object's text: the dictionary, and the raw stream bytes cut by /Length (so a stream may hold any bytes). */
 	private static function object_body( $pdf, $start ) {
-		$s = strpos( $pdf, 'stream', $start );
 		$e = strpos( $pdf, 'endobj', $start );
 		if ( false === $e ) {
 			return null;
 		}
-		if ( false === $s || $s > $e ) {
+		// The word also stands inside link addresses ("livestream"): the real one follows the end of the dictionary.
+		if ( ! preg_match( '/>>\s*stream/', substr( $pdf, $start, min( 65536, $e - $start ) ), $m, PREG_OFFSET_CAPTURE ) ) {
 			return array( 'text' => substr( $pdf, $start, $e - $start ), 'end' => $e + 6 );
 		}
+		$s    = $start + $m[0][1] + strlen( $m[0][0] ) - 6;
 		$dict = substr( $pdf, $start, $s - $start );
 		$len  = null;
 		if ( preg_match( '/\/Length\s+(\d+)(\s+\d+\s+R)?/', $dict, $l ) && empty( $l[2] ) ) {
@@ -279,8 +768,8 @@ class Potoorder_Scan {
 		return false === $p ? $objects[ $num ] : substr( $objects[ $num ], 0, $p );
 	}
 
-	/** Page objects in reading order, walking /Kids. Inherited /Rotate is passed down. */
-	private static function page_list( array $objects, $num, array &$pages, $rotate, $depth = 0 ) {
+	/** Page objects in reading order, walking /Kids. Inherited /Rotate, /Resources and page size are passed down. */
+	private static function page_list( array $objects, $num, array &$pages, $rotate, $depth = 0, $res = '', $box = array( 0, 0, 595, 842 ) ) {
 		$d = self::dict( $objects, $num );
 		if ( null === $d || $depth > 20 ) {
 			return false;
@@ -288,12 +777,21 @@ class Potoorder_Scan {
 		if ( preg_match( '/\/Rotate\s+(-?\d+)/', $d, $r ) ) {
 			$rotate = (int) $r[1];
 		}
+		if ( preg_match( '/\/Resources\s+\d+\s+0\s+R/', $d, $r ) ) {
+			$res = $r[0];
+		}
+		if ( preg_match( '/\/CropBox\s*\[([^\]]+)\]/', $d, $r ) || preg_match( '/\/MediaBox\s*\[([^\]]+)\]/', $d, $r ) ) {
+			$b = array_map( 'floatval', preg_split( '/\s+/', trim( $r[1] ) ) );
+			if ( 4 === count( $b ) && $b[0] !== $b[2] && $b[1] !== $b[3] ) {
+				$box = array( min( $b[0], $b[2] ), min( $b[1], $b[3] ), max( $b[0], $b[2] ), max( $b[1], $b[3] ) );
+			}
+		}
 		if ( preg_match( '/\/Type\s*\/Pages\b/', $d ) ) {
 			if ( ! preg_match( '/\/Kids\s*\[([^\]]*)\]/', $d, $k ) || ! preg_match_all( '/(\d+)\s+0\s+R/', $k[1], $kids ) ) {
 				return false;
 			}
 			foreach ( $kids[1] as $kid ) {
-				if ( ! self::page_list( $objects, (int) $kid, $pages, $rotate, $depth + 1 ) ) {
+				if ( ! self::page_list( $objects, (int) $kid, $pages, $rotate, $depth + 1, $res, $box ) ) {
 					return false;
 				}
 			}
@@ -302,36 +800,64 @@ class Potoorder_Scan {
 		if ( ! preg_match( '/\/Type\s*\/Page\b/', $d ) ) {
 			return false;
 		}
-		$pages[] = array( 'dict' => $d, 'rotate' => $rotate );
+		$pages[] = array( 'dict' => false === strpos( $d, '/Resources' ) ? $d . ' ' . $res : $d, 'rotate' => $rotate, 'box' => $box );
 		return true;
 	}
 
-	/** The one JPEG picture a scanned page shows, or null when the page holds anything else. */
-	private static function page_jpeg( array $objects, array $page ) {
-		$res = $page['dict'];
-		if ( preg_match( '/\/Resources\s+(\d+)\s+0\s+R/', $res, $r ) ) {
-			$res = (string) self::dict( $objects, (int) $r[1] );
-		}
-		if ( ! preg_match( '/\/XObject\s*(<<.*?>>|(\d+)\s+0\s+R)/s', $res, $x ) ) {
+	/** The picture a scanned page shows (JPEG, or plain grey, colour or black-and-white pixels), or null. */
+	private static function page_jpeg( array $objects, $num, $rotate ) {
+		$d = self::dict( $objects, $num );
+		if ( null === $d || preg_match( '/\/(SMask|Mask|ImageMask\s+true)\b/', $d ) || preg_match( '/\/DeviceCMYK/', $d ) ) {
 			return null;
 		}
-		$xobj = empty( $x[2] ) ? $x[1] : (string) self::dict( $objects, (int) $x[2] );
-		if ( ! preg_match_all( '/\/[^\s\/<>\[\]]+\s+(\d+)\s+0\s+R/', $xobj, $refs ) || 1 !== count( $refs[1] ) ) {
+		if ( preg_match( '/\/Decode\s*\[\s*([\d.]+)/', $d, $m ) && (float) $m[1] > 0 ) {
+			return null; // inverted colours
+		}
+		// Pictures written as ASCII85 come from print programs, not scanners, and are huge: one took 200 MB to rebuild.
+		$data = preg_match( '/\/ASCII85Decode\b/', $d ) ? null : self::stream( $objects, $num );
+		if ( null === $data ) {
 			return null;
 		}
-		$num = (int) $refs[1][0];
-		$d   = self::dict( $objects, $num );
-		if ( null === $d || ! preg_match( '/\/Subtype\s*\/Image/', $d ) || ! preg_match( '/\/Filter\s*(\[\s*)?\/DCTDecode\s*\]?/', $d ) ) {
+		if ( ! preg_match( '/\/DCTDecode\b/', $d ) ) {
+			$data = self::png( $objects, $d, $data );
+		}
+		return null === $data ? null : array( 'data' => $data, 'rotate' => $rotate );
+	}
+
+	/** Unpacked PDF pixels as a PNG file, which GD can open; null for a colour layout not known here. */
+	private static function png( array $objects, $d, $data ) {
+		$get  = function ( $key, $else ) use ( $d ) {
+			return preg_match( '/\/' . $key . '\s+(\d+)/', $d, $m ) ? (int) $m[1] : $else;
+		};
+		$w    = $get( 'Width', 0 );
+		$h    = $get( 'Height', 0 );
+		$bits = $get( 'BitsPerComponent', 8 );
+		$n    = 0;
+		if ( preg_match( '/\/ColorSpace\s*\/(DeviceGray|DeviceRGB)\b/', $d, $m ) ) {
+			$n = 'DeviceRGB' === $m[1] ? 3 : 1;
+		} elseif ( preg_match( '/\/ColorSpace\s*(?:\[\s*\/ICCBased\s+(\d+)\s+0\s+R|(\d+)\s+0\s+R)/', $d, $m ) ) {
+			$num = (int) $m[1];
+			if ( ! $num && preg_match( '/\/ICCBased\s+(\d+)\s+0\s+R/', (string) self::dict( $objects, (int) $m[2] ), $icc ) ) {
+				$num = (int) $icc[1];
+			}
+			$n = preg_match( '/\/N\s+([13])\b/', (string) self::dict( $objects, $num ), $m ) ? (int) $m[1] : 0;
+		}
+		if ( ! $w || ! $h || ! $n || ! in_array( $bits, array( 1, 8 ), true ) || ( 1 === $bits && 1 !== $n ) ) {
 			return null;
 		}
-		if ( preg_match( '/\/(SMask|Mask|Decode)\b/', $d ) || preg_match( '/\/DeviceCMYK/', $d ) ) {
+		$row = (int) ceil( $w * $n * $bits / 8 );
+		if ( $get( 'Predictor', 1 ) < 10 ) { // plain rows: PNG wants a filter byte before each
+			if ( strlen( $data ) < $row * $h || 2 === $get( 'Predictor', 1 ) ) {
+				return null;
+			}
+			$data = "\0" . implode( "\0", str_split( substr( $data, 0, $row * $h ), $row ) );
+		} elseif ( strlen( $data ) < ( $row + 1 ) * $h ) {
 			return null;
 		}
-		$p = strpos( $objects[ $num ], "\0STREAM\0" );
-		if ( false === $p ) {
-			return null;
-		}
-		return array( 'data' => substr( $objects[ $num ], $p + 8 ), 'rotate' => $page['rotate'] );
+		$chunk = function ( $type, $body ) {
+			return pack( 'N', strlen( $body ) ) . $type . $body . pack( 'N', crc32( $type . $body ) );
+		};
+		return "\x89PNG\r\n\x1a\n" . $chunk( 'IHDR', pack( 'NNCCCCC', $w, $h, $bits, 3 === $n ? 2 : 0, 0, 0, 0 ) ) . $chunk( 'IDAT', gzcompress( $data, 1 ) ) . $chunk( 'IEND', '' );
 	}
 
 	/**
@@ -367,7 +893,7 @@ class Potoorder_Scan {
 		$k    = 1.0;
 		if ( max( $w, $h ) > self::MAX_EDGE ) {
 			$k  = self::MAX_EDGE / max( $w, $h );
-			$im = imagescale( $im, max( 1, (int) round( $w * $k ) ), max( 1, (int) round( $h * $k ) ), IMG_BICUBIC );
+			$im = self::resize( $im, max( 1, (int) round( $w * $k ) ), max( 1, (int) round( $h * $k ) ) );
 		}
 		// A page photographed from the side is a trapezoid on a darker desk: cut it out and make it a rectangle.
 		// The corners are found on the small copy; the page is taken from the full photo, because the sheet is

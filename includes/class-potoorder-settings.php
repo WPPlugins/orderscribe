@@ -8,21 +8,22 @@ class Potoorder_Settings {
 	const OPTION  = 'potoorder_settings';
 	const ALIASES = 'potoorder_aliases';
 	const USAGE   = 'potoorder_usage';
-	// Models offered for an own key; the first one is the default.
+	// The model named in each request; the service decides the model it really uses.
 	const MODELS = array( 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-fable-5-1', 'claude-haiku-5-5' );
 
 	public static function defaults() {
 		return array(
-			'mode'           => 'own', // 'service' = OrderScribe service, 'own' = the store's own Anthropic key, 'wp' = WordPress AI Client.
+			'mode'           => 'service', // since 0.8.5 the OrderScribe service is the only way to read orders
 			'site_key'       => '',
-			'api_key'        => '',
 			'model'          => self::MODELS[0],
 			'auto_create'    => 'yes',
 			// Pending payment sends the customer no email: a person can look at the order before WooCommerce writes to them.
 			'order_status'   => 'pending',
 			'price_source'   => 'store',
-			// The customer's own price from a B2B price plugin (Wholesale Prices, B2BKing) instead of the store price.
+			// The customer's own price from a B2B price plugin (Potoorder_Prices::sources()) instead of the store price.
 			'customer_prices' => 'yes',
+			// Another price plugin than the ones known by name: ask the store's own cart for the customer's price.
+			'cart_prices'    => 'no',
 			// A buyer's price that differs from what the customer pays stops the automatic order.
 			'price_check'    => 'yes',
 			// An email to the store when a purchase order that came by email is read: 'all', 'problems' or 'off'.
@@ -42,7 +43,12 @@ class Potoorder_Settings {
 	}
 
 	public static function all() {
-		return wp_parse_args( get_option( self::OPTION, array() ), self::defaults() );
+		$all = wp_parse_args( get_option( self::OPTION, array() ), self::defaults() );
+		// Up to 0.8.4 a store could read with its own Anthropic key or the WordPress AI Client; since 0.8.5 only the
+		// service. An old saved key is never used and is dropped from the option at the next save.
+		$all['mode'] = 'service';
+		unset( $all['api_key'] );
+		return $all;
 	}
 
 	public static function get( $key ) {
@@ -64,9 +70,6 @@ class Potoorder_Settings {
 			if ( isset( $input[ $k ] ) ) {
 				$new[ $k ] = sanitize_text_field( $input[ $k ] );
 			}
-		}
-		if ( isset( $input['model'] ) && in_array( $input['model'], self::MODELS, true ) ) {
-			$new['model'] = $input['model'];
 		}
 		if ( isset( $input['imap_host'] ) ) {
 			$host = strtolower( trim( sanitize_text_field( $input['imap_host'] ) ) );
@@ -111,7 +114,7 @@ class Potoorder_Settings {
 			}
 		}
 		// Secrets: an empty field keeps the stored value so it never has to be shown again.
-		foreach ( array( 'api_key', 'imap_pass' ) as $k ) {
+		foreach ( array( 'imap_pass' ) as $k ) {
 			if ( isset( $input[ $k ] ) && '' !== trim( (string) $input[ $k ] ) ) {
 				$new[ $k ] = trim( sanitize_text_field( $input[ $k ] ) );
 			}
@@ -121,16 +124,12 @@ class Potoorder_Settings {
 		if ( $moved && $new['imap_pass'] === $old['imap_pass'] ) {
 			$new['imap_pass'] = '';
 		}
-		foreach ( array( 'auto_create', 'imap_enabled', 'customer_prices', 'price_check' ) as $k ) {
+		foreach ( array( 'auto_create', 'imap_enabled', 'customer_prices', 'cart_prices', 'price_check' ) as $k ) {
 			$new[ $k ] = ! empty( $input[ $k ] ) ? 'yes' : 'no';
 		}
 		$statuses = array( 'pending', 'on-hold', 'processing' );
 		if ( isset( $input['order_status'] ) && in_array( $input['order_status'], $statuses, true ) ) {
 			$new['order_status'] = $input['order_status'];
-		}
-		// The service is chosen with the Connect button (it needs a site key); here only an existing choice can change.
-		if ( isset( $input['mode'] ) && in_array( $input['mode'], array( 'service', 'own', 'wp' ), true ) && ( 'own' === $input['mode'] || ( 'wp' === $input['mode'] && self::wp_ai() ) || ( 'service' === $input['mode'] && '' !== $old['site_key'] ) ) ) {
-			$new['mode'] = $input['mode'];
 		}
 		if ( isset( $input['price_source'] ) && in_array( $input['price_source'], array( 'store', 'po' ), true ) ) {
 			$new['price_source'] = $input['price_source'];
@@ -139,9 +138,6 @@ class Potoorder_Settings {
 			$new['mail_provider'] = $input['mail_provider'];
 		}
 		update_option( self::OPTION, $new, false );
-		if ( $new['api_key'] !== $old['api_key'] || $new['mode'] !== $old['mode'] ) {
-			Potoorder_Extractor::clear_problem();
-		}
 		// Another mailbox, or checking switched on again: only mail that arrives from now on is read.
 		if ( $moved || $new['imap_folder'] !== $old['imap_folder'] || ( 'yes' === $new['imap_enabled'] && 'yes' !== $old['imap_enabled'] ) ) {
 			delete_option( Potoorder_Mailbox::CURSOR );
@@ -172,18 +168,9 @@ class Potoorder_Settings {
 		update_option( self::OPTION, array_merge( self::all(), $values ), false );
 	}
 
-	/** True when orders can be read: a connected service, an own API key or the WordPress AI Client. */
+	/** True when orders can be read: the store is connected to the OrderScribe service. */
 	public static function ready() {
-		$mode = self::get( 'mode' );
-		if ( 'wp' === $mode ) {
-			return self::wp_ai();
-		}
-		return 'service' === $mode ? '' !== self::get( 'site_key' ) : '' !== self::get( 'api_key' );
-	}
-
-	/** True on WordPress 7.0 and later, where the core AI Client exists. Its provider is set in Settings > Connectors. */
-	public static function wp_ai() {
-		return function_exists( 'wp_ai_client_prompt' );
+		return '' !== (string) self::get( 'site_key' );
 	}
 
 	// Purchase orders read this calendar month (information only, nothing is limited).

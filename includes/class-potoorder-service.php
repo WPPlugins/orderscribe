@@ -2,7 +2,7 @@
 defined( 'ABSPATH' ) || exit;
 
 /**
- * The OrderScribe service: reads orders without an Anthropic account of your own.
+ * The OrderScribe service: reads the orders, so the store needs no AI account of its own.
  * The allowance (free orders, then a paid plan) is counted on the service, not in this plugin.
  */
 class Potoorder_Service {
@@ -16,12 +16,9 @@ class Potoorder_Service {
 		return 'service' === Potoorder_Settings::get( 'mode' );
 	}
 
-	/** Messages API address and headers for the chosen way of reading orders. */
+	/** Messages API address and headers: every order is read through the service. */
 	public static function endpoint() {
-		if ( self::active() ) {
-			return array( self::url( '/v1/messages' ), array( 'authorization' => 'Bearer ' . Potoorder_Settings::get( 'site_key' ) ) );
-		}
-		return array( Potoorder_Extractor::ENDPOINT, array( 'x-api-key' => Potoorder_Settings::get( 'api_key' ) ) );
+		return array( self::url( '/v1/messages' ), array( 'authorization' => 'Bearer ' . Potoorder_Settings::get( 'site_key' ) ) );
 	}
 
 	private static function call( $method, $path, $body = null, $auth = true ) {
@@ -51,7 +48,7 @@ class Potoorder_Service {
 
 	/**
 	 * An iPhone (HEIC), TIFF or BMP photo as JPEG bytes, converted by the service; it keeps nothing.
-	 * Works in both reading modes once the store has a site key (Connect has been pressed once).
+	 * Works once the store has a site key (Connect has been pressed once).
 	 *
 	 * @return string|WP_Error
 	 */
@@ -120,6 +117,44 @@ class Potoorder_Service {
 		$r = self::call( 'POST', '/v1/license', array( 'license_key' => $key ) );
 		delete_transient( 'potoorder_service_usage' );
 		return $r;
+	}
+
+	/** The paid plans as the service sells them today: id, name, usd a month, orders a month, current, can_buy. */
+	public static function plans( $usage ) {
+		$out = array();
+		foreach ( is_array( $usage ) && isset( $usage['plans'] ) ? (array) $usage['plans'] : array() as $p ) {
+			if ( is_array( $p ) && isset( $p['id'], $p['name'], $p['usd'], $p['orders'] ) && preg_match( '/^[a-z]{2,20}$/', (string) $p['id'] ) ) {
+				$out[] = array(
+					'id'      => (string) $p['id'],
+					'name'    => sanitize_text_field( (string) $p['name'] ),
+					'usd'     => (int) $p['usd'],
+					'orders'  => (int) $p['orders'],
+					'current' => ! empty( $p['current'] ),
+					'can_buy' => ! empty( $p['can_buy'] ),
+				);
+			}
+		}
+		return $out;
+	}
+
+	/**
+	 * Buys a plan or, when the store already pays by card, moves it to another one.
+	 *
+	 * @return string|array|WP_Error address of the payment page (only checkout.stripe.com or polar.sh is accepted), or the
+	 *                               service's answer array( 'changed' => true, 'plan_name', 'limit', 'from' ) after a change of plan
+	 */
+	public static function checkout( $plan ) {
+		$r = self::call( 'POST', '/v1/checkout', array( 'plan' => $plan ) );
+		delete_transient( 'potoorder_service_usage' );
+		if ( is_wp_error( $r ) || ! empty( $r['changed'] ) ) {
+			return $r;
+		}
+		$url  = isset( $r['url'] ) ? (string) $r['url'] : '';
+		$host = (string) wp_parse_url( $url, PHP_URL_HOST );
+		if ( 'https' !== wp_parse_url( $url, PHP_URL_SCHEME ) || ! preg_match( '/^(checkout\.stripe\.com|(.+\.)?polar\.sh)$/', $host ) ) {
+			return new WP_Error( 'potoorder_checkout', __( 'The payment page could not be opened. Try again later or write to maksims@burcenko.com.', 'orderscribe' ) );
+		}
+		return $url;
 	}
 
 	/** Called after each order read: the count shown in the plugin goes stale. */

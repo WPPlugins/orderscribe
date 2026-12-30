@@ -13,7 +13,7 @@ class Potoorder_Admin {
 
 	public static function init() {
 		add_action( 'admin_menu', array( __CLASS__, 'menu' ) );
-		foreach ( array( 'upload', 'paste', 'review', 'retry', 'settings', 'test_imap', 'connect', 'license', 'ms_device', 'ms_poll', 'ms_link', 'ms_paste', 'ms_disconnect' ) as $a ) {
+		foreach ( array( 'upload', 'paste', 'review', 'retry', 'original', 'settings', 'test_imap', 'connect', 'license', 'buy', 'ms_device', 'ms_poll', 'ms_link', 'ms_paste', 'ms_disconnect' ) as $a ) {
 			add_action( 'admin_post_potoorder_' . $a, array( __CLASS__, 'handle_' . $a ) );
 		}
 		add_filter( 'plugin_action_links_' . plugin_basename( POTOORDER_FILE ), array( __CLASS__, 'links' ) );
@@ -181,6 +181,44 @@ class Potoorder_Admin {
 		self::back( array( 'po' => $post_id, 'msg' => 'created' ) );
 	}
 
+	/** The original document of a purchase order in review, only for people who may review it. */
+	public static function handle_original() {
+		self::guard();
+		$post_id = isset( $_GET['po'] ) ? absint( $_GET['po'] ) : 0;
+		check_admin_referer( 'potoorder_original_' . $post_id );
+		$o = Potoorder_Processor::CPT === get_post_type( $post_id ) ? Potoorder_Processor::original( $post_id ) : null;
+		if ( ! $o ) {
+			wp_die( esc_html__( 'The original is no longer kept.', 'orderscribe' ), '', array( 'response' => 404 ) );
+		}
+		// Only pictures and PDF open in the page; anything else (an Excel or HTML file a stranger sent) is a download.
+		$inline = in_array( $o['type'], array( 'application/pdf', 'image/jpeg', 'image/png', 'image/webp', 'image/gif' ), true );
+		nocache_headers();
+		header( 'Content-Type: ' . ( $inline ? $o['type'] : 'application/octet-stream' ) );
+		header( 'X-Content-Type-Options: nosniff' );
+		header( 'Content-Length: ' . filesize( $o['path'] ) );
+		header( 'Content-Disposition: ' . ( $inline ? 'inline' : 'attachment; filename="' . ( '' !== $o['name'] ? $o['name'] : 'purchase-order' ) . '"' ) );
+		readfile( $o['path'] ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_readfile -- a private file sent to the browser.
+		exit;
+	}
+
+	/** The original next to the lines: a picture, a PDF, or a link to download it. */
+	private static function original_html( $post_id ) {
+		$o = Potoorder_Processor::original( $post_id );
+		if ( ! $o ) {
+			return;
+		}
+		$url = wp_nonce_url( admin_url( 'admin-post.php?action=potoorder_original&po=' . (int) $post_id ), 'potoorder_original_' . (int) $post_id );
+		echo '<div style="flex:2 1 300px;min-width:0;position:sticky;top:40px"><h3 style="margin-top:0">' . esc_html__( 'Original', 'orderscribe' ) . '</h3>';
+		if ( 0 === strpos( $o['type'], 'image/' ) ) {
+			printf( '<div style="max-height:calc(100vh - 140px);overflow:auto;border:1px solid #c3c4c7"><a href="%1$s" target="_blank" rel="noopener"><img src="%1$s" alt="%2$s" style="display:block;width:100%%;height:auto"></a></div>', esc_url( $url ), esc_attr__( 'Original purchase order', 'orderscribe' ) );
+		} elseif ( 'application/pdf' === $o['type'] ) {
+			printf( '<iframe src="%s" title="%s" style="width:100%%;height:80vh;border:1px solid #c3c4c7"></iframe>', esc_url( $url ), esc_attr__( 'Original purchase order', 'orderscribe' ) );
+		} else {
+			printf( '<p><a class="button" href="%s">%s</a></p>', esc_url( $url ), esc_html__( 'Download the original file', 'orderscribe' ) );
+		}
+		echo '<p class="description">' . esc_html__( 'Kept in your store until the order is created, at most 30 days.', 'orderscribe' ) . '</p></div>';
+	}
+
 	public static function handle_retry() {
 		self::guard();
 		check_admin_referer( 'potoorder_retry' );
@@ -272,12 +310,25 @@ class Potoorder_Admin {
 		self::back( array( 'tab' => 'settings', 'msg' => 'licensed' ) );
 	}
 
-	/** "3 of 5 free orders used" for the service, or the local count for an own key. */
-	private static function usage_text() {
-		if ( ! Potoorder_Service::active() ) {
-			/* translators: %d: number of purchase orders */
-			return sprintf( __( 'Purchase orders read this month: %d', 'orderscribe' ), Potoorder_Settings::usage() );
+	/** A plan's button: the service opens a card payment page for this store, or changes the plan it already pays for. */
+	public static function handle_buy() {
+		self::guard( self::SETTINGS_CAP );
+		check_admin_referer( 'potoorder_buy' );
+		$url = Potoorder_Service::checkout( isset( $_POST['potoorder_plan'] ) ? sanitize_key( wp_unslash( $_POST['potoorder_plan'] ) ) : '' );
+		if ( is_wp_error( $url ) ) {
+			set_transient( 'potoorder_err_' . get_current_user_id(), $url->get_error_message(), 60 );
+			self::back( array( 'tab' => 'settings', 'msg' => 'err' ) );
 		}
+		if ( is_array( $url ) ) {
+			Potoorder_Extractor::clear_problem();
+			self::back( array( 'tab' => 'settings', 'msg' => isset( $url['from'] ) && 'now' === $url['from'] ? 'plan_now' : 'plan_next' ) );
+		}
+		wp_redirect( $url ); // phpcs:ignore WordPress.Security.SafeRedirect.wp_redirect_wp_redirect -- payment page on checkout.stripe.com or polar.sh, host checked in Potoorder_Service::checkout().
+		exit;
+	}
+
+	/** "3 of 5 free orders used", from the service. */
+	private static function usage_text() {
 		$u = Potoorder_Service::usage();
 		if ( Potoorder_Service::needs_reconnect( $u ) ) {
 			return __( 'The OrderScribe service no longer knows this store. Press Connect again in Settings.', 'orderscribe' );
@@ -290,7 +341,11 @@ class Potoorder_Admin {
 			return sprintf( __( 'Free purchase orders used: %1$d of %2$d (OrderScribe service)', 'orderscribe' ), (int) $u['used'], (int) $u['limit'] );
 		}
 		/* translators: 1: orders read this month, 2: monthly allowance */
-		return sprintf( __( 'Purchase orders read this month: %1$d of %2$d (OrderScribe service)', 'orderscribe' ), (int) $u['used'], (int) $u['limit'] );
+		$text = sprintf( __( 'Purchase orders read this month: %1$d of %2$d (OrderScribe service)', 'orderscribe' ), (int) $u['used'], (int) $u['limit'] );
+		if ( (int) $u['limit'] > 0 && (int) $u['used'] >= 0.8 * (int) $u['limit'] ) {
+			$text .= '. ' . __( 'Your plan is almost used up: see the bigger plans in Settings.', 'orderscribe' );
+		}
+		return $text;
 	}
 
 	// ---------- pages ----------
@@ -331,6 +386,8 @@ class Potoorder_Admin {
 			'mswait'  => array( 'warning', __( 'Microsoft has not seen the sign-in yet. Enter the code at microsoft.com/devicelogin, sign in, then press the button again.', 'orderscribe' ) ),
 			'connected' => array( 'success', __( 'Connected to the OrderScribe service. You can read purchase orders now.', 'orderscribe' ) ),
 			'licensed'  => array( 'success', __( 'Licence key accepted.', 'orderscribe' ) ),
+			'plan_now'  => array( 'success', __( 'Your new plan is on.', 'orderscribe' ) ),
+			'plan_next' => array( 'success', __( 'Done. The new plan starts with your next payment; until then everything stays as it is.', 'orderscribe' ) ),
 			'requeued'  => array( 'success', __( 'The purchase order will be read again in a moment.', 'orderscribe' ) ),
 			'gone'      => array( 'error', __( 'This purchase order cannot be read again: its file is no longer kept. Upload it again.', 'orderscribe' ) ),
 			'bad_host'  => array( 'error', __( 'Not saved: the IMAP server must be a plain name such as imap.example.com.', 'orderscribe' ) ),
@@ -348,7 +405,7 @@ class Potoorder_Admin {
 			printf( '<div class="notice notice-%s"><p>%s</p></div>', esc_attr( $map[ $msg ][0] ), esc_html( $map[ $msg ][1] ) );
 		}
 		if ( ! Potoorder_Settings::ready() && ! has_filter( 'potoorder_pre_extract' ) && current_user_can( self::SETTINGS_CAP ) ) {
-			printf( '<div class="notice notice-warning"><p>%s <a href="%s">%s</a></p></div>', esc_html__( 'Choose how purchase orders are read: the OrderScribe service (first 5 purchase orders free, no account needed) or your own Anthropic API key.', 'orderscribe' ), esc_url( self::url( array( 'tab' => 'settings' ) ) ), esc_html__( 'Settings', 'orderscribe' ) );
+			printf( '<div class="notice notice-warning"><p>%s <a href="%s">%s</a></p></div>', esc_html__( 'Connect the OrderScribe service to read purchase orders: the first 5 are free, no account needed.', 'orderscribe' ), esc_url( self::url( array( 'tab' => 'settings' ) ) ), esc_html__( 'Settings', 'orderscribe' ) );
 		}
 		$imap_err = get_option( 'potoorder_imap_error' );
 		if ( $imap_err ) {
@@ -466,9 +523,14 @@ class Potoorder_Admin {
 			return;
 		}
 		$editable = 'review' === $status;
+		echo '<div style="display:flex;gap:24px;flex-wrap:wrap-reverse;align-items:flex-end"><div style="flex:3 1 460px;min-width:0">';
 		echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '">';
 		wp_nonce_field( 'potoorder_review' );
 		echo '<input type="hidden" name="action" value="potoorder_review"><input type="hidden" name="po" value="' . (int) $post_id . '">';
+		Potoorder_Prices::prefetch( Potoorder_Processor::price_pairs( $po, $matches ), $cust );
+		if ( '' !== Potoorder_Prices::problem() ) {
+			echo '<p class="notice notice-warning inline">' . esc_html( Potoorder_Prices::problem() ) . '</p>';
+		}
 		echo '<table class="widefat striped"><thead><tr><th>' . esc_html__( 'Their code', 'orderscribe' ) . '</th><th>' . esc_html__( 'Description', 'orderscribe' ) . '</th><th>' . esc_html__( 'Qty', 'orderscribe' ) . '</th><th>' . esc_html__( 'Their price', 'orderscribe' ) . '</th><th>' . esc_html__( 'Your product', 'orderscribe' ) . '</th></tr></thead><tbody>';
 		foreach ( $po['lines'] as $i => $line ) {
 			$m    = isset( $matches[ $i ] ) ? (array) $matches[ $i ] : array();
@@ -505,6 +567,10 @@ class Potoorder_Admin {
 			if ( $editable ) {
 				$qty .= '<br><input type="number" step="any" min="0" style="width:6em" name="potoorder_qty[' . (int) $i . ']" value="' . esc_attr( (string) $to ) . '" aria-label="' . esc_attr__( 'Quantity to send', 'orderscribe' ) . '">';
 			}
+			if ( $editable && isset( $line['second'] ) ) {
+				/* translators: %s: how the second reading of a photo gives this line */
+				$qty .= '<br><strong>' . esc_html( '' !== (string) $line['second'] ? sprintf( __( 'Check: second reading says %s', 'orderscribe' ), $line['second'] ) : __( 'Check: only one of two readings has this line', 'orderscribe' ) ) . '</strong>';
+			}
 			if ( abs( $to - (float) $line['quantity'] ) > 0.0001 && $shown ) {
 				/* translators: 1: quantity in shop units, 2: product name */
 				$qty .= '<br><small>' . esc_html( sprintf( __( '= %1$s x %2$s', 'orderscribe' ), $to, $shown->get_name() ) ) . '</small>';
@@ -523,7 +589,9 @@ class Potoorder_Admin {
 			echo '<p>' . esc_html__( 'Your choice is remembered: next time this customer sends the same code, it matches by itself.', 'orderscribe' ) . '</p>';
 			submit_button( __( 'Create order', 'orderscribe' ) );
 		}
-		echo '</form>';
+		echo '</form></div>';
+		self::original_html( $post_id );
+		echo '</div>';
 	}
 
 	/** The buyer's price, and the customer's own price or the price it differs from. */
@@ -585,7 +653,7 @@ class Potoorder_Admin {
 				echo '<p class="notice notice-error inline">' . esc_html__( 'The OrderScribe service no longer knows this store. Connect again; a licence key you bought can then be entered again below.', 'orderscribe' ) . '</p>';
 			}
 			submit_button( $lost ? __( 'Connect again', 'orderscribe' ) : __( 'Connect to the OrderScribe service', 'orderscribe' ), 'primary', 'submit', false );
-			echo '</form><p>' . esc_html__( 'Or use your own Anthropic API key below.', 'orderscribe' ) . '</p>';
+			echo '</form>';
 		} else {
 			echo '<p>' . esc_html( self::usage_text() );
 			$plan = Potoorder_Service::usage();
@@ -593,6 +661,7 @@ class Potoorder_Admin {
 				echo ' <a href="' . esc_url( $plan['upgrade_url'] ) . '" target="_blank" rel="noopener">' . esc_html__( 'See plans', 'orderscribe' ) . '</a>';
 			}
 			echo '</p>';
+			self::plans_html( $plan );
 			echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '">';
 			wp_nonce_field( 'potoorder_license' );
 			echo '<input type="hidden" name="action" value="potoorder_license"><label>' . esc_html__( 'Licence key', 'orderscribe' ) . ' <input type="text" name="potoorder_license_key" class="regular-text" autocomplete="off"></label> ';
@@ -603,23 +672,6 @@ class Potoorder_Admin {
 		echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '">';
 		wp_nonce_field( 'potoorder_settings' );
 		echo '<input type="hidden" name="action" value="potoorder_settings"><table class="form-table">';
-		if ( '' !== $s['site_key'] || Potoorder_Settings::wp_ai() ) {
-			$ways = '';
-			if ( '' !== $s['site_key'] ) {
-				$ways .= '<label><input type="radio" name="potoorder[mode]" value="service"' . checked( 'service', $s['mode'], false ) . '> ' . esc_html__( 'OrderScribe service', 'orderscribe' ) . '</label><br>';
-			}
-			$ways .= '<label><input type="radio" name="potoorder[mode]" value="own"' . checked( 'own', $s['mode'], false ) . '> ' . esc_html__( 'My own Anthropic API key', 'orderscribe' ) . '</label>';
-			if ( Potoorder_Settings::wp_ai() ) {
-				$ways .= '<br><label><input type="radio" name="potoorder[mode]" value="wp"' . checked( 'wp', $s['mode'], false ) . '> ' . esc_html__( 'The AI provider set up in WordPress (Settings > Connectors)', 'orderscribe' ) . '</label><p class="description">' . esc_html__( 'The provider must read PDF files and images and answer in JSON, for example Anthropic Claude.', 'orderscribe' ) . '</p>';
-			}
-			self::row( __( 'Read orders with', 'orderscribe' ), $ways );
-		}
-		self::row( __( 'Anthropic API key', 'orderscribe' ), '<input type="password" name="potoorder[api_key]" class="regular-text" autocomplete="off" placeholder="' . esc_attr( $s['api_key'] ? __( 'Saved. Type to replace.', 'orderscribe' ) : 'sk-ant-...' ) . '"><p class="description">' . esc_html__( 'Only for your own key: create one at console.anthropic.com. Order files are then sent to the Anthropic API to be read; see the plugin readme.', 'orderscribe' ) . '</p>' );
-		$models = '';
-		foreach ( Potoorder_Settings::MODELS as $m ) {
-			$models .= '<option value="' . esc_attr( $m ) . '"' . selected( $m, $s['model'], false ) . '>' . esc_html( $m ) . '</option>';
-		}
-		self::row( __( 'Model', 'orderscribe' ), '<select name="potoorder[model]">' . $models . '</select><p class="description">' . esc_html__( 'Only for your own key. The service chooses its model itself.', 'orderscribe' ) . '</p>' );
 		self::row( __( 'Create orders automatically', 'orderscribe' ), '<label><input type="checkbox" name="potoorder[auto_create]" value="1"' . checked( 'yes', $s['auto_create'], false ) . '> ' . esc_html__( 'When every line matches a product. Otherwise the order waits for your review.', 'orderscribe' ) . '</label>' );
 		$opts = '';
 		foreach ( array( 'pending' => __( 'Pending payment', 'orderscribe' ), 'on-hold' => __( 'On hold', 'orderscribe' ), 'processing' => __( 'Processing', 'orderscribe' ) ) as $k => $v ) {
@@ -632,7 +684,7 @@ class Potoorder_Admin {
 			__( 'Customer prices', 'orderscribe' ),
 			'<label><input type="checkbox" name="potoorder[customer_prices]" value="1"' . checked( 'yes', $s['customer_prices'], false ) . '> ' . esc_html__( 'Charge each customer their own price from my B2B price plugin', 'orderscribe' ) . '</label><p class="description">'
 			/* translators: %s: names of the price plugins found */
-			. esc_html( $found ? sprintf( __( 'Found: %s. Used with "Use my store prices".', 'orderscribe' ), implode( ', ', $found ) ) : __( 'Works with WooCommerce Wholesale Prices and B2BKing. None of them is active.', 'orderscribe' ) ) . '</p>'
+			. esc_html( $found ? sprintf( __( 'Found: %s. Used with "Use my store prices".', 'orderscribe' ), implode( ', ', $found ) ) : __( 'None of the price plugins OrderScribe knows by name is active: Wholesale Prices, B2BKing, Whols, WholesaleX, Tiered Pricing Table, Role Based Pricing by Meow Crew, ELEX Role Based Pricing, Product Prices by User Roles, Wholesale for WooCommerce.', 'orderscribe' ) ) . '</p><p><label><input type="checkbox" name="potoorder[cart_prices]" value="1"' . checked( 'yes', $s['cart_prices'], false ) . '> ' . esc_html__( 'I use another price plugin: take the price the customer would see in my shop\'s cart', 'orderscribe' ) . '</label></p>'
 		);
 		self::row( __( 'Price check', 'orderscribe' ), '<label><input type="checkbox" name="potoorder[price_check]" value="1"' . checked( 'yes', $s['price_check'], false ) . '> ' . esc_html__( 'When their price differs from what the customer pays, the order waits for you', 'orderscribe' ) . '</label><p class="description">' . esc_html__( 'Both prices are shown side by side. Differences under 1% and prices written with or without tax do not count.', 'orderscribe' ) . '</p>' );
 		$notify = '';
@@ -665,6 +717,39 @@ class Potoorder_Admin {
 		echo '</form>';
 		if ( Potoorder_Mailbox::microsoft() ) {
 			self::microsoft_box();
+		}
+	}
+
+	/** The paid plans side by side; prices and counts come from the service, so they are always today's. */
+	private static function plans_html( $usage ) {
+		$plans = Potoorder_Service::plans( $usage );
+		if ( ! array_filter( wp_list_pluck( $plans, 'can_buy' ) ) ) {
+			return;
+		}
+		$paid  = isset( $usage['plan'] ) && 'free' !== $usage['plan'];
+		$limit = $paid ? (int) $usage['limit'] : 0;
+		echo '<div style="display:flex;gap:12px;flex-wrap:wrap;max-width:760px;margin:12px 0">';
+		foreach ( $plans as $p ) {
+			echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '" style="flex:1 1 200px;box-sizing:border-box;padding:14px 16px;background:#fff;border:' . ( $p['current'] ? '2px solid #2271b1' : '1px solid #c3c4c7' ) . ';border-radius:4px">';
+			wp_nonce_field( 'potoorder_buy' );
+			echo '<input type="hidden" name="action" value="potoorder_buy"><input type="hidden" name="potoorder_plan" value="' . esc_attr( $p['id'] ) . '">';
+			echo '<strong>' . esc_html( $p['name'] ) . '</strong><br><span style="font-size:22px;line-height:1.6">$' . (int) $p['usd'] . '</span> ' . esc_html__( 'a month', 'orderscribe' ) . '<br>';
+			/* translators: %s: number of purchase orders */
+			echo esc_html( sprintf( __( 'up to %s purchase orders a month', 'orderscribe' ), number_format_i18n( $p['orders'] ) ) ) . '<p style="margin-bottom:0">';
+			if ( $p['current'] ) {
+				esc_html_e( 'Your plan', 'orderscribe' );
+			} elseif ( $p['can_buy'] ) {
+				/* translators: %s: plan name */
+				submit_button( sprintf( $paid ? __( 'Change to %s', 'orderscribe' ) : __( 'Buy %s', 'orderscribe' ), $p['name'] ), 'standard' === $p['id'] && ! $paid ? 'primary' : 'secondary', 'submit', false, array( 'id' => 'potoorder-plan-' . $p['id'] ) );
+				if ( $paid ) {
+					echo '<br><small>' . esc_html( $p['orders'] > $limit ? __( 'Starts now. Your card is charged the difference for the rest of this month.', 'orderscribe' ) : __( 'Starts with your next payment. Nothing is charged now.', 'orderscribe' ) ) . '</small>';
+				}
+			}
+			echo '</p></form>';
+		}
+		echo '</div>';
+		if ( ! $paid ) {
+			echo '<p class="description">' . esc_html__( 'Every plan does the same; only the number of orders differs. You pay by card on a secure payment page and the plan switches on in this store by itself; no key to copy. Cancel at any time.', 'orderscribe' ) . '</p>';
 		}
 	}
 

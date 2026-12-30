@@ -10,7 +10,6 @@ defined( 'ABSPATH' ) || exit;
  * another plugin's copies.
  */
 class Potoorder_Extractor {
-	const ENDPOINT = 'https://api.anthropic.com/v1/messages';
 	// Models that accept server-side refusal fallbacks in "default" mode.
 	const FALLBACK_MODELS = array( 'claude-fable-5-1', 'claude-opus-5-5', 'claude-opus-5', 'claude-sonnet-5-5' );
 	// A key that no longer works or money that ran out: shown on every admin page until a read works again.
@@ -77,6 +76,7 @@ class Potoorder_Extractor {
 			. "Return every ordered line exactly as written. Rules:\n"
 			. "- sku: the SUPPLIER's item code if the document shows one (columns like 'Supplier SKU', 'Vendor item', 'Your ref'). Otherwise null.\n"
 			. "- customer_sku: the BUYER's own item code (columns like 'Our item', 'Item #', 'Part no.'). Otherwise null.\n"
+			. "- A barcode number (EAN, UPC, GTIN) is an item code too: put it in sku when the line has no supplier code, never only in the description.\n"
 			. "- description: the product text as written, including size, colour or pack size.\n"
 			. "- description_en: the same item in plain English shop words (translate, expand abbreviations such as 'lge' = large, 'cs' = case), keeping every size, colour and pack size.\n"
 			. "- quantity: number of units ordered as a number. If quantity is given in cases or packs, keep that number and put the unit in 'unit'. If the buyer counts single pieces ('x 1000 cups'), keep that number and set unit to 'pcs'.\n"
@@ -110,10 +110,15 @@ class Potoorder_Extractor {
 		}
 
 		if ( ! Potoorder_Settings::ready() ) {
-			return new WP_Error( 'potoorder_api', __( 'Connect the OrderScribe service or add your Anthropic API key in OrderScribe settings.', 'orderscribe' ) );
+			return new WP_Error( 'potoorder_api', __( 'Connect the OrderScribe service in OrderScribe settings.', 'orderscribe' ) );
+		}
+		if ( $file && ! empty( $file['pages'] ) ) {
+			return self::extract_pages( $file['pages'], $email_context );
 		}
 
-		$content = array();
+		self::$unsure = false;
+		$mark         = $file && ! empty( $file['digital'] ) ? 'digital' : '';
+		$content      = array();
 		if ( $file && 'document' === $file['kind'] ) {
 			$content[] = array( 'type' => 'document', 'source' => array( 'type' => 'base64', 'media_type' => $file['media_type'], 'data' => $file['data'] ) );
 		} elseif ( $file && 'image' === $file['kind'] ) {
@@ -134,7 +139,7 @@ class Potoorder_Extractor {
 		for ( $part = 1; $part <= self::MAX_PARTS; $part++ ) {
 			$content[ count( $content ) - 1 ]['text'] = $rules . self::part_rule( $done, $file_read );
 
-			$po   = self::request( $content, self::schema() );
+			$po   = self::request( $content, self::schema(), $mark );
 			$data = is_wp_error( $po ) ? $po->get_error_data() : null;
 			$cut  = is_array( $data ) && isset( $data['partial'] );
 			if ( is_wp_error( $po ) && ! $cut ) {
@@ -163,7 +168,289 @@ class Potoorder_Extractor {
 			return new WP_Error( 'potoorder_api', __( 'The order is too long to read in one go. Split it into smaller files.', 'orderscribe' ) );
 		}
 		$whole['lines'] = $done;
+		if ( self::$unsure && $done ) {
+			$whole['doubt'] = __( 'This scan could only be read once, without a second look. Check every line against the original before creating the order.', 'orderscribe' );
+		}
 		return $whole;
+	}
+
+	// ---------- scans and photos: every page is read twice ----------
+
+	/** Pages of one scan at most: about 12 minutes of reading. */
+	const MAX_PAGES = 30;
+
+	/** Set when the service read a file with the quick model although it needed the careful one. */
+	private static $unsure = false;
+
+	/** The purchase order being read: all its requests carry this, so the service counts one order, not every page. */
+	private static $order = '';
+
+	public static function set_order( $id ) {
+		self::$order = preg_match( '/^[a-f0-9]{32}$/', (string) $id ) ? (string) $id : '';
+	}
+
+	/**
+	 * A scan or photo, page by page. Each page is read twice from different pictures: the whole page, and its two
+	 * overlapping halves. Only a page where both readings agree on every line is trusted; line by line is not enough
+	 * (2026-12-17 test on 80 spoiled pages: 25 wrong lines of 2 280 were the same in both readings, none of them a
+	 * code or quantity on a page that agreed completely). Any difference makes the whole order wait for a person.
+	 *
+	 * @param string[] $pages JPEG bytes, from Potoorder_Scan::pages()
+	 */
+	private static function extract_pages( array $pages, $email_context ) {
+		$count = count( $pages );
+		if ( $count > self::MAX_PAGES ) {
+			/* translators: %d: number of pages */
+			return new WP_Error( 'potoorder_api', sprintf( __( 'The scan has more than %d pages. Split it into smaller files.', 'orderscribe' ), self::MAX_PAGES ) );
+		}
+		$with_mail = self::instructions( self::cap( $email_context, 8000 ) );
+		$plain     = self::instructions( '' );
+		$whole     = null;
+		$lines     = array();
+		$checks    = array();
+		$nothing   = 0;
+		foreach ( $pages as $i => $jpeg ) {
+			$rule = "\n\nIf the picture shows an order but it cannot be read, set is_purchase_order to true and return an empty lines list. Never guess a code or number you cannot see clearly.";
+			if ( $count > 1 ) {
+				$rule = sprintf( "\n\nThis picture is page %1\$d of %2\$d of one document. Return only the ordered lines on this page. Header fields that are not on it stay empty.", $i + 1, $count ) . $rule;
+			}
+			$a = self::look( $jpeg, ( $i ? $plain : $with_mail ) . $rule );
+			if ( is_wp_error( $a ) ) {
+				return $a;
+			}
+			$halves = Potoorder_Scan::halves( $jpeg );
+			$res    = self::compare( $a['lines'], array() );
+			// When most lines differ, one reading usually went wrong as a whole: the halves are read once more. A page
+			// that is really blurred differs again.
+			for ( $try = 1; $halves && $try <= 2; $try++ ) {
+				$part = "\n\nThis picture is one part of a page that was cut across. Return only the ordered lines that are completely visible in it, also when the page heading is missing; it is part of a purchase order.";
+				$help = "\nThe first line of this page, to show which column belongs to which field (do not return it unless it is in the picture): ";
+				$keep = array_flip( array( 'sku', 'customer_sku', 'description', 'quantity', 'unit', 'unit_price' ) );
+				$top  = self::look( $halves[0], $plain . $part . ( $try > 1 && $a['lines'] ? $help . wp_json_encode( array_intersect_key( $a['lines'][0], $keep ) ) : '' ) );
+				if ( is_wp_error( $top ) ) {
+					return $top;
+				}
+				// The lower half has no column headings: one line of the page shows which column is which.
+				$like   = $a['lines'] ? $a['lines'][0] : ( $top['lines'] ? $top['lines'][0] : null );
+				$bottom = self::look( $halves[1], $plain . $part . ( $like ? $help . wp_json_encode( array_intersect_key( $like, $keep ) ) : '' ) );
+				if ( is_wp_error( $bottom ) ) {
+					return $bottom;
+				}
+				$res = self::compare( $a['lines'], self::join( $top['lines'], $bottom['lines'] ) );
+				if ( $res['differ'] <= 2 || $res['differ'] * 2 <= count( $res['lines'] ) ) {
+					break;
+				}
+			}
+			if ( $res['differ'] || ! empty( $a['cut'] ) || ! $halves ) {
+				$checks[] = self::page_note( $i + 1, $count, $res );
+			}
+			$lines = array_merge( $lines, $res['lines'] );
+			unset( $a['cut'] );
+			if ( ! $whole ) {
+				$whole = $a;
+			} elseif ( empty( $whole['is_purchase_order'] ) && ! empty( $a['is_purchase_order'] ) && $res['lines'] ) {
+				$whole = $a; // page 1 was a cover sheet
+			} else {
+				$whole = self::fill( $whole, $a );
+			}
+			// An invoice or a catalogue in the mailbox: two pages without a single ordered line are enough to know.
+			$nothing = $lines ? 0 : $nothing + 1;
+			if ( $nothing >= 2 && empty( $whole['is_purchase_order'] ) ) {
+				break;
+			}
+		}
+		$whole['lines'] = $lines;
+		if ( $lines ) {
+			$whole['is_purchase_order'] = true;
+		}
+		if ( $checks ) {
+			$whole['doubt'] = __( 'Scans and photos are read twice, and the two readings did not agree.', 'orderscribe' ) . ' ' . implode( ' ', $checks ) . ' ' . __( 'Compare with the original before creating the order.', 'orderscribe' );
+		}
+		return $whole;
+	}
+
+	/** One reading of one picture: the order array with a clean lines list ('cut' when the answer was too long), or WP_Error. */
+	private static function look( $jpeg, $rules ) {
+		$po   = self::request(
+			array(
+				array( 'type' => 'image', 'source' => array( 'type' => 'base64', 'media_type' => 'image/jpeg', 'data' => base64_encode( $jpeg ) ) ), // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode -- API needs base64.
+				array( 'type' => 'text', 'text' => $rules ),
+			),
+			self::schema(),
+			'view'
+		);
+		$data = is_wp_error( $po ) ? $po->get_error_data() : null;
+		if ( is_array( $data ) && isset( $data['partial'] ) ) {
+			return array( 'is_purchase_order' => true, 'lines' => self::salvage( $data['partial'] ), 'cut' => true );
+		}
+		if ( is_wp_error( $po ) ) {
+			return $po;
+		}
+		$po['lines'] = isset( $po['lines'] ) ? array_values( array_filter( (array) $po['lines'], 'is_array' ) ) : array();
+		return $po;
+	}
+
+	/** The item codes of a line, in one spelling; which column they came from does not matter. */
+	private static function codes( array $l ) {
+		$out = array();
+		foreach ( array( 'sku', 'customer_sku' ) as $k ) {
+			$c = isset( $l[ $k ] ) ? strtoupper( preg_replace( '/\s+/', '', (string) $l[ $k ] ) ) : '';
+			if ( '' !== $c ) {
+				$out[ $c ] = true;
+			}
+		}
+		ksort( $out );
+		return array_keys( $out );
+	}
+
+	/** The same product text: the same numbers in it, and nearly the same letters. */
+	private static function same_text( $a, $b ) {
+		preg_match_all( '/\d+/', (string) $a, $na );
+		preg_match_all( '/\d+/', (string) $b, $nb );
+		if ( $na[0] !== $nb[0] ) {
+			return false;
+		}
+		$a = strtolower( preg_replace( '/[\s[:punct:]]+/', '', (string) $a ) );
+		$b = strtolower( preg_replace( '/[\s[:punct:]]+/', '', (string) $b ) );
+		similar_text( $a, $b, $pct );
+		return $a === $b || $pct >= 85;
+	}
+
+	/** The same item in both readings (quantity and price may still differ). */
+	private static function same_item( array $a, array $b ) {
+		$ca = self::codes( $a );
+		$cb = self::codes( $b );
+		if ( $ca || $cb ) {
+			return $ca == $cb; // phpcs:ignore Universal.Operators.StrictComparisons -- a code of digits only becomes an integer key
+		}
+		return self::same_text( isset( $a['description'] ) ? $a['description'] : '', isset( $b['description'] ) ? $b['description'] : '' );
+	}
+
+	/** What the two readings of one line disagree on: 'code', 'quantity', 'price', 'unit', or '' when they agree. */
+	private static function difference( array $a, array $b ) {
+		if ( ! self::same_item( $a, $b ) ) {
+			return 'code';
+		}
+		if ( ! isset( $a['quantity'], $b['quantity'] ) || abs( (float) $a['quantity'] - (float) $b['quantity'] ) > 0.0001 ) {
+			return 'quantity';
+		}
+		$pa = isset( $a['unit_price'] ) ? (float) $a['unit_price'] : null;
+		$pb = isset( $b['unit_price'] ) ? (float) $b['unit_price'] : null;
+		// A price only one picture shows as a price (its column heading is cut off in the other) is kept: it is compared
+		// with the store's price anyway. Only a store that charges the buyer's price needs it seen twice.
+		if ( ( null === $pa ) !== ( null === $pb ) ? 'po' === Potoorder_Settings::get( 'price_source' ) : ( null !== $pa && abs( $pa - $pb ) > 0.0005 ) ) {
+			return 'price';
+		}
+		// A unit only one reading gives can come from a column heading the other picture does not show. Pieces, rolls and
+		// units in another language are all single things: only a case, pack or box changes how many to send.
+		$big = array( 'case', 'pack', 'box' );
+		$ua  = isset( $a['unit'] ) ? Potoorder_Matcher::unit_kind( $a['unit'] ) : '';
+		$ub  = isset( $b['unit'] ) ? Potoorder_Matcher::unit_kind( $b['unit'] ) : '';
+		return '' !== $ua && '' !== $ub && $ua !== $ub && ( in_array( $ua, $big, true ) || in_array( $ub, $big, true ) ) ? 'unit' : '';
+	}
+
+	/** Lines of the two halves as one list: the lines both halves show (the overlap) are taken once. */
+	private static function join( array $top, array $bottom ) {
+		for ( $n = min( count( $top ), count( $bottom ) ); $n > 0; $n-- ) {
+			$tail = array_slice( $top, -$n );
+			$same = true;
+			foreach ( $tail as $k => $l ) {
+				if ( ! self::same_item( $l, $bottom[ $k ] ) ) {
+					$same = false;
+					break;
+				}
+			}
+			if ( $same ) {
+				return array_merge( $top, array_slice( $bottom, $n ) );
+			}
+		}
+		return array_merge( $top, $bottom );
+	}
+
+	/**
+	 * Two readings of one page. 'lines' is the list to show; a line the readings do not agree on carries 'second'
+	 * (what the other reading says). 'differ' counts them, 'extra' are lines only the second reading has.
+	 *
+	 * @return array{lines:array,differ:int,extra:array}
+	 */
+	public static function compare( array $a, array $b ) {
+		$show   = $a ? $a : $b;
+		$other  = $a ? $b : array();
+		$differ = $a ? 0 : count( $b );
+		$extra  = array();
+		if ( count( $show ) === count( $other ) ) {
+			foreach ( $show as $i => $l ) {
+				if ( '' !== self::difference( $l, $other[ $i ] ) ) {
+					++$differ;
+					$show[ $i ]['second'] = self::line_text( $other[ $i ] );
+				} elseif ( ! isset( $l['unit_price'] ) && isset( $other[ $i ]['unit_price'] ) ) {
+					$show[ $i ]['unit_price'] = $other[ $i ]['unit_price'];
+				}
+			}
+		} elseif ( $a ) {
+			$used = array();
+			foreach ( $show as $i => $l ) {
+				$hit = null;
+				foreach ( $other as $k => $o ) {
+					if ( ! isset( $used[ $k ] ) && self::same_item( $l, $o ) ) {
+						$hit = $k;
+						break;
+					}
+				}
+				if ( null === $hit ) {
+					++$differ;
+					$show[ $i ]['second'] = '';
+					continue;
+				}
+				$used[ $hit ] = true;
+				if ( '' !== self::difference( $l, $other[ $hit ] ) ) {
+					++$differ;
+					$show[ $i ]['second'] = self::line_text( $other[ $hit ] );
+				}
+			}
+			$extra   = array_values( array_diff_key( $other, $used ) );
+			$differ += max( count( $extra ), $differ ? 0 : 1 );
+		}
+		return array( 'lines' => $show, 'differ' => $differ, 'extra' => $extra );
+	}
+
+	/** One line in words: "20 x SUP-G-299 C-35871 at 15.34". */
+	private static function line_text( array $l ) {
+		$codes = trim( ( isset( $l['sku'] ) ? $l['sku'] : '' ) . ' ' . ( isset( $l['customer_sku'] ) ? $l['customer_sku'] : '' ) );
+		$name  = '' !== $codes ? $codes : ( isset( $l['description'] ) ? $l['description'] : '' );
+		return trim( ( isset( $l['quantity'] ) ? $l['quantity'] : '?' ) . ' x ' . $name . ( isset( $l['unit_price'] ) ? ' @ ' . $l['unit_price'] : '' ) );
+	}
+
+	private static function page_note( $page, $count, array $res ) {
+		$n = max( 1, $res['differ'] );
+		/* translators: 1: page number, 2: number of lines */
+		$t = $count > 1 ? sprintf( _n( 'Page %1$d: %2$d line differs.', 'Page %1$d: %2$d lines differ.', $n, 'orderscribe' ), $page, $n )
+			/* translators: %d: number of lines */
+			: sprintf( _n( '%d line differs.', '%d lines differ.', $n, 'orderscribe' ), $n );
+		if ( $n > 3 && $n * 2 > count( $res['lines'] ) ) {
+			$t .= ' ' . __( 'The picture is too unclear to trust: ask the customer for a sharper photo or the original file.', 'orderscribe' );
+			return $t;
+		}
+		if ( $res['extra'] ) {
+			/* translators: %s: order lines */
+			$t .= ' ' . sprintf( __( 'Only the second reading has: %s.', 'orderscribe' ), implode( '; ', array_map( array( __CLASS__, 'line_text' ), array_slice( $res['extra'], 0, 5 ) ) ) );
+		}
+		return $t;
+	}
+
+	/** Header fields a first page left empty, from a later page. */
+	private static function fill( array $to, array $from ) {
+		foreach ( array( 'po_number', 'order_date', 'currency', 'notes' ) as $k ) {
+			if ( empty( $to[ $k ] ) && ! empty( $from[ $k ] ) ) {
+				$to[ $k ] = $from[ $k ];
+			}
+		}
+		foreach ( array( 'buyer', 'ship_to' ) as $k ) {
+			if ( empty( $to[ $k ] ) || ! array_filter( (array) $to[ $k ] ) ) {
+				$to[ $k ] = isset( $from[ $k ] ) ? $from[ $k ] : array();
+			}
+		}
+		return $to;
 	}
 
 	/** Lines asked for in one answer when the model reads a PDF or image itself. */
@@ -265,18 +552,15 @@ class Potoorder_Extractor {
 	}
 
 	/**
-	 * One Messages API call with a JSON schema answer, to Anthropic or through the OrderScribe service.
+	 * One Messages API call with a JSON schema answer, through the OrderScribe service.
 	 * Errors carry data: status (HTTP code, if any) and retry (true when trying again later can work).
 	 *
 	 * @return array|WP_Error the decoded answer
 	 */
-	public static function request( array $content, array $schema ) {
-		if ( 'wp' === Potoorder_Settings::get( 'mode' ) ) {
-			return self::request_wp( $content, $schema );
-		}
+	public static function request( array $content, array $schema, $mark = '' ) {
 		list( $endpoint, $auth ) = Potoorder_Service::endpoint();
 		$model                   = Potoorder_Settings::get( 'model' );
-		$via                     = Potoorder_Service::active() ? __( 'OrderScribe service', 'orderscribe' ) : __( 'Anthropic API', 'orderscribe' );
+		$via                     = __( 'OrderScribe service', 'orderscribe' );
 		$body                    = array(
 			'model'         => $model,
 			// About 300 text lines or 100 scanned lines per answer; longer orders are read in parts (extract()).
@@ -294,8 +578,14 @@ class Potoorder_Extractor {
 			array(
 				'anthropic-version' => '2023-06-01',
 				'content-type'      => 'application/json',
+				// For the service: what kind of file this is ('view' = one picture of a page read twice, 'digital' = a PDF
+				// with real text), and which purchase order the request belongs to.
+				'x-orderscribe-file' => $mark,
 			)
 		);
+		if ( '' !== self::$order ) {
+			$headers['x-orderscribe-order'] = self::$order;
+		}
 		if ( in_array( $model, self::FALLBACK_MODELS, true ) ) {
 			$body['fallbacks']         = 'default';
 			$headers['anthropic-beta'] = 'server-side-fallback-2026-07-01';
@@ -310,7 +600,7 @@ class Potoorder_Extractor {
 			)
 		);
 		if ( is_wp_error( $res ) ) {
-			/* translators: %s: "Anthropic API" or "OrderScribe service" */
+			/* translators: %s: "OrderScribe service" */
 			return new WP_Error( 'potoorder_api', sprintf( __( 'Could not reach the %s: ', 'orderscribe' ), $via ) . $res->get_error_message(), array( 'retry' => true ) );
 		}
 		$code = (int) wp_remote_retrieve_response_code( $res );
@@ -320,7 +610,7 @@ class Potoorder_Extractor {
 		}
 		if ( 200 !== $code ) {
 			$msg = isset( $data['error']['message'] ) ? $data['error']['message'] : 'HTTP ' . $code;
-			/* translators: %s: "Anthropic API" or "OrderScribe service" */
+			/* translators: %s: "OrderScribe service" */
 			$msg     = sprintf( __( '%s error: ', 'orderscribe' ), $via ) . $msg;
 			$account = in_array( $code, array( 401, 402, 403 ), true ) || false !== stripos( $msg, 'credit balance' );
 			if ( $account ) {
@@ -331,6 +621,9 @@ class Potoorder_Extractor {
 			return new WP_Error( 'potoorder_api', $msg, array( 'status' => $code, 'retry' => $retry ) );
 		}
 		self::clear_problem();
+		if ( '1' === (string) wp_remote_retrieve_header( $res, 'x-orderscribe-unsure' ) ) {
+			self::$unsure = true;
+		}
 		$stop = isset( $data['stop_reason'] ) ? $data['stop_reason'] : '';
 		if ( 'refusal' === $stop ) {
 			return new WP_Error( 'potoorder_api', __( 'The model declined to read this document.', 'orderscribe' ) );
@@ -354,43 +647,6 @@ class Potoorder_Extractor {
 			}
 		}
 		return new WP_Error( 'potoorder_api', __( 'The API answer was empty.', 'orderscribe' ) );
-	}
-
-	/**
-	 * The same call through the WordPress AI Client (WordPress 7.0+): the site owner picks the provider and
-	 * keeps its key in Settings > Connectors. Same content blocks and JSON schema as request().
-	 *
-	 * @return array|WP_Error the decoded answer
-	 */
-	private static function request_wp( array $content, array $schema ) {
-		$via = __( 'WordPress AI', 'orderscribe' );
-		if ( ! Potoorder_Settings::wp_ai() ) {
-			return new WP_Error( 'potoorder_api', __( 'This WordPress has no AI Client (it needs WordPress 7.0 or later). Choose another way to read orders in OrderScribe settings.', 'orderscribe' ) );
-		}
-		$prompt = wp_ai_client_prompt();
-		foreach ( $content as $block ) {
-			if ( 'text' === $block['type'] ) {
-				$prompt->with_text( $block['text'] );
-			} else {
-				$prompt->with_file( 'data:' . $block['source']['media_type'] . ';base64,' . $block['source']['data'], $block['source']['media_type'] );
-			}
-		}
-		$prompt->using_max_tokens( 32000 );
-		$prompt->as_json_response( $schema );
-		if ( ! $prompt->is_supported_for_text_generation() ) {
-			$msg = __( 'No AI provider in Settings > Connectors can read this purchase order. Set one up there (for example Anthropic), or choose another way to read orders in OrderScribe settings.', 'orderscribe' );
-			update_option( self::PROBLEM, array( 'message' => $msg, 'time' => time() ), false );
-			// Comes back once a provider is set up: the email is read then.
-			return new WP_Error( 'potoorder_api', $msg, array( 'retry' => true ) );
-		}
-		$text = $prompt->generate_text();
-		if ( is_wp_error( $text ) ) {
-			/* translators: %s: "WordPress AI" */
-			return new WP_Error( 'potoorder_api', sprintf( __( '%s error: ', 'orderscribe' ), $via ) . $text->get_error_message(), array( 'retry' => true ) );
-		}
-		self::clear_problem();
-		$out = json_decode( (string) $text, true );
-		return is_array( $out ) ? $out : new WP_Error( 'potoorder_api', __( 'The API answer was empty.', 'orderscribe' ) );
 	}
 
 	/** The last account problem (wrong key, no credit, allowance used up), or ''. */

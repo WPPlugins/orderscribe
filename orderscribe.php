@@ -2,8 +2,8 @@
 /**
  * Plugin Name:       OrderScribe - Purchase Order Reader for WooCommerce
  * Description:       Turns purchase orders your B2B customers email you (PDF, Excel, CSV, Word or plain text) into WooCommerce orders. AI reads every line, matches it to your products and creates the order for you.
- * Version:           0.8.4.1
- * Requires at least: 7.0
+ * Version:           0.8.5
+ * Requires at least: 6.5
  * Requires PHP:      7.4
  * Requires Plugins:  woocommerce
  * Author:            Maksims Burcenko
@@ -16,7 +16,7 @@
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'POTOORDER_VERSION', '0.8.4.1' );
+define( 'POTOORDER_VERSION', '0.8.5' );
 define( 'POTOORDER_FILE', __FILE__ );
 define( 'POTOORDER_DIR', plugin_dir_path( __FILE__ ) );
 
@@ -25,6 +25,7 @@ require_once POTOORDER_DIR . 'includes/class-potoorder-scan.php';
 require_once POTOORDER_DIR . 'includes/class-potoorder-file-reader.php';
 require_once POTOORDER_DIR . 'includes/class-potoorder-service.php';
 require_once POTOORDER_DIR . 'includes/class-potoorder-extractor.php';
+require_once POTOORDER_DIR . 'includes/class-potoorder-storefront.php';
 require_once POTOORDER_DIR . 'includes/class-potoorder-prices.php';
 require_once POTOORDER_DIR . 'includes/class-potoorder-matcher.php';
 require_once POTOORDER_DIR . 'includes/class-potoorder-processor.php';
@@ -42,6 +43,9 @@ add_action(
 		}
 	}
 );
+
+// A signed price question from this store to itself is answered before anything else decides who the visitor is.
+Potoorder_Storefront::listen();
 
 // The 15-minute schedule is known even while WooCommerce is off: WordPress drops an event whose schedule it does not know.
 Potoorder_Mailbox::init();
@@ -67,7 +71,7 @@ add_action(
 		if ( function_exists( 'wp_add_privacy_policy_content' ) ) {
 			wp_add_privacy_policy_content(
 				__( 'OrderScribe', 'orderscribe' ),
-				wp_kses_post( wpautop( __( 'When we receive a purchase order by email or upload, its contents are sent to Anthropic (https://www.anthropic.com/legal/privacy) to be read, either directly or through the OrderScribe service (https://orderscribe.burcenko.com/privacy). This can include the name, email address, phone number and delivery address of the person who placed the order. If a Microsoft 365 or Outlook.com mailbox is connected, the order emails are fetched from Microsoft (https://privacy.microsoft.com/privacystatement). The extracted order is stored in this site\'s database together with the order it created.', 'orderscribe' ) ) )
+				wp_kses_post( wpautop( __( 'When we receive a purchase order by email or upload, its contents are sent to the OrderScribe service (https://orderscribe.burcenko.com/privacy), which has them read by Anthropic (https://www.anthropic.com/legal/privacy). This can include the name, email address, phone number and delivery address of the person who placed the order. If a Microsoft 365 or Outlook.com mailbox is connected, the order emails are fetched from Microsoft (https://privacy.microsoft.com/privacystatement). The extracted order is stored in this site\'s database together with the order it created. The original document is kept on this site only while the order waits for a person, at most 30 days.', 'orderscribe' ) ) )
 			);
 		}
 	}

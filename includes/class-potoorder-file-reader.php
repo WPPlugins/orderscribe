@@ -19,7 +19,7 @@ class Potoorder_File_Reader {
 			return new WP_Error( 'potoorder_file', __( 'File is larger than 20 MB.', 'orderscribe' ) );
 		}
 		if ( Potoorder_Service::active() && $bytes > self::SERVICE_BYTES ) {
-			return new WP_Error( 'potoorder_file', __( 'The OrderScribe service reads files up to 8 MB. Split the order into smaller files, or use your own Anthropic API key (up to 20 MB).', 'orderscribe' ) );
+			return new WP_Error( 'potoorder_file', __( 'The OrderScribe service reads files up to 8 MB. Split the order into smaller files.', 'orderscribe' ) );
 		}
 		return null;
 	}
@@ -44,11 +44,11 @@ class Potoorder_File_Reader {
 			// A turned, straightened or flattened picture is sent even when it came out bigger than the original.
 			$send  = null !== $fixed && ( strlen( $fixed ) < strlen( $raw ) || 'pdf' === $ext || Potoorder_Scan::changed() ) ? $fixed : $raw;
 			$type  = 'pdf' === $ext ? 'application/pdf' : ( $send === $fixed ? 'image/jpeg' : ( 'png' === $ext ? 'image/png' : ( 'webp' === $ext ? 'image/webp' : 'image/jpeg' ) ) );
-			$size  = self::too_big( strlen( $send ) );
+			$size  = Potoorder_Scan::pages() ? null : self::too_big( strlen( $send ) ); // pages are sent one by one
 			if ( $size ) {
 				return $size;
 			}
-			return array( 'kind' => 'pdf' === $ext ? 'document' : 'image', 'media_type' => $type, 'data' => base64_encode( $send ), 'scan' => Potoorder_Scan::summary( strlen( $raw ), strlen( $send ) ) ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode -- API needs base64.
+			return array( 'kind' => 'pdf' === $ext ? 'document' : 'image', 'media_type' => $type, 'data' => base64_encode( $send ), 'scan' => Potoorder_Scan::summary( strlen( $raw ), strlen( $send ) ), 'pages' => Potoorder_Scan::pages(), 'digital' => Potoorder_Scan::digital() ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode -- API needs base64.
 		}
 		$size = self::too_big( filesize( $path ) );
 		if ( $size ) {
@@ -417,7 +417,7 @@ class Potoorder_File_Reader {
 	private static function photo( $blob ) {
 		$fixed = Potoorder_Scan::available() ? Potoorder_Scan::image( $blob, false ) : null;
 		$send  = null !== $fixed && ( strlen( $fixed ) < strlen( $blob ) || Potoorder_Scan::changed() ) ? $fixed : $blob;
-		return array( 'kind' => 'image', 'media_type' => 'image/jpeg', 'data' => base64_encode( $send ), 'scan' => null !== $fixed ? Potoorder_Scan::summary( strlen( $blob ), strlen( $send ) ) : '' ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode -- API needs base64.
+		return array( 'kind' => 'image', 'media_type' => 'image/jpeg', 'data' => base64_encode( $send ), 'scan' => null !== $fixed ? Potoorder_Scan::summary( strlen( $blob ), strlen( $send ) ) : '', 'pages' => null !== $fixed ? Potoorder_Scan::pages() : array() ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode -- API needs base64.
 	}
 
 	/** Old Excel 97-2003 (.xls): the OLE2 container, then its BIFF8 cell records. Same text form as xlsx(). */
@@ -788,7 +788,8 @@ class Potoorder_File_Reader {
 	}
 
 	private static function convert( $s, $from ) {
-		if ( function_exists( 'mb_convert_encoding' ) ) {
+		// PHP 7.4 does not refuse a code page mbstring lacks (1257, 1250): it returns question marks. So it is asked first.
+		if ( function_exists( 'mb_convert_encoding' ) && in_array( $from, mb_list_encodings(), true ) ) {
 			try {
 				$out = mb_convert_encoding( $s, 'UTF-8', $from );
 				if ( false !== $out ) {

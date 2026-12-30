@@ -1,14 +1,14 @@
 === OrderScribe - Purchase Order Reader for WooCommerce ===
 Contributors: maksimsburcenko
 Tags: woocommerce, b2b, wholesale, purchase order, order import
-Requires at least: 7.0
+Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 0.8.4.1
+Stable tag: 0.8.5
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
-Stop retyping purchase orders. Your B2B customers email a PDF or spreadsheet, and the order appears in WooCommerce.
+Stop retyping purchase orders. Customers email a PDF or spreadsheet, and the WooCommerce order is created by itself when every line is clear.
 
 == Description ==
 
@@ -17,10 +17,12 @@ Wholesale customers send purchase orders as PDF, Excel, Word files or plain emai
 OrderScribe does that work:
 
 * Reads the purchase order with AI: PO number, buyer, delivery address and every line (their item code, description, quantity, price).
-* Matches each line to your products: by your SKU, by the customer's own item code, by product name, and with AI when the customer writes it their own way ("blue gloves lge", another language, "1000 cups" when you sell cases of 500).
+* Matches each line to your products: by your SKU, by barcode (EAN, UPC), by the customer's own item code, by product name, and with AI when the customer writes it their own way ("blue gloves lge", another language, "1000 cups" when you sell cases of 500).
 * Turns pieces into your selling units (1000 cups = 2 cases of 500) and checks every match against size, colour, price and pack size before an order is created by itself.
 * Creates the WooCommerce order for the right customer account, with the PO number saved on the order.
-* Charges each customer their own price from WooCommerce Wholesale Prices or B2BKing, and stops the order when the price on the purchase order differs from it, showing both prices.
+* Charges each customer their own price from your wholesale or role price plugin (Wholesale Suite, B2BKing, Whols, WholesaleX, Tiered Pricing Table and more, see the FAQ), and stops the order when the price on the purchase order differs from it, showing both prices.
+* Reads scans and phone photos twice, from different pictures of the same page. If the two readings differ anywhere, the order waits for you and the doubtful lines are marked.
+* Shows the original document next to the lines while an order waits for you.
 * Lines it is not sure about wait for you. Pick the product once, and the plugin remembers it for that customer next time.
 * Never creates the same PO twice from the same customer.
 * Emails you when a purchase order that came by email is ready: the order was created, it waits for you, or it could not be read. One short email with a link; choose all, only problems, or none, and who gets it.
@@ -30,19 +32,15 @@ OrderScribe does that work:
 * Orders in another currency than your store, or for more than you have in stock, wait for you.
 * New orders get the status Pending payment by default, so WooCommerce emails nobody before you have looked.
 
-Files: PDF (also scanned), XLSX, CSV (UTF-8, UTF-16 and the usual Windows code pages), DOCX, TXT, PNG, JPG, and forwarded emails (.eml). Other formats (XLS, DOC, ODS, ODT, RTF, HEIC, TIFF) are never dropped: the order waits for you with a note.
+Files: PDF (also scanned), Excel (XLSX, XLS), CSV (UTF-8, UTF-16 and the usual Windows code pages), Word (DOCX, RTF), LibreOffice (ODS, ODT), TXT, HTML, XML orders (UBL, Peppol, cXML), EDI (EDIFACT, X12), photos (JPG, PNG, WebP, HEIC, TIFF) and forwarded emails (.eml). A file it cannot read is never dropped: the order waits for you with a note.
 
 Reading runs in the background (WooCommerce's Action Scheduler), so a long purchase order does not time out the page. If the AI service is busy or your credit or allowance has run out, the order is tried again later and a notice tells you what to fix.
 
-Two ways to read orders, you choose in Settings:
-
-* OrderScribe service: connect with one click, no Anthropic account needed. Your first 5 purchase orders are free, once per store; after that a paid plan ($49 a month for up to 100 orders, see https://orderscribe.burcenko.com/pricing) or your own key.
-* Your own Anthropic API key: no limits in the plugin. You pay Anthropic only for what you read, usually about 2-3 US cents per purchase order.
-* WordPress 7.0 and later: the AI provider you set up in Settings > Connectors (WordPress AI Client). The plugin keeps no key of its own then; the provider must read PDF files and images and answer in JSON, for example Anthropic Claude.
+Orders are read by the OrderScribe service: connect with one click, no AI account needed. Your first 5 purchase orders are free, once per store; after that a paid plan: Starter $19 a month for up to 100 orders, Standard $49 for up to 300, Pro $129 for up to 1,500 (https://orderscribe.burcenko.com/pricing). Every plan does the same; only the number of orders differs. One purchase order counts as one, whatever the file. A scan or photo order of 1 to 4 pages counts as 1, of 5 to 8 pages as 2 at most, of 9 to 12 pages as 3 at most, and so on. A document that is not an order does not count.
 
 == External services ==
 
-Purchase orders are read by AI through one of two services, whichever you chose in Settings. Nothing is sent until you connect the service or save an API key. An optional third service, Microsoft, is used only if you connect a Microsoft mailbox.
+Purchase orders are read by AI through the OrderScribe service, which passes them to the Anthropic API. Nothing is sent until you connect the service. Microsoft is used only if you connect a Microsoft mailbox.
 
 = OrderScribe service (https://orderscribe.burcenko.com/pricing) =
 
@@ -52,36 +50,46 @@ Run by the plugin author. What is sent and when:
 * Reading (POST /v1/messages): each time an order is read, the same content described below for the Anthropic API is sent with the site key, and the service passes it to the Anthropic API with its own key.
 * Usage (GET /v1/usage): when you open the OrderScribe pages, at most every 5 minutes, the site key is sent to get the order count and limit.
 * Licence (POST /v1/license): when you enter a licence key, the key is sent with the site key.
+* Buying or changing a plan (POST /v1/checkout): when you press a plan's button, the plan's name is sent with the site key. You pay on Stripe's own page.
 
-The service keeps the store address, the site key's hash, the licence key's hash, the plan and the number of orders read; it does not keep order content. To stop abuse, the IP addresses that register stores are counted per day as a salted hash.
+The service keeps the store address, the site key's hash, the licence key's hash, the plan, the number of orders read and what reading them cost each month, and for 14 days a random number for each order (so that the pages of one order count once); it does not keep order content. To stop abuse, the IP addresses that register stores are counted per day as a salted hash.
 Terms: https://orderscribe.burcenko.com/terms
 Privacy policy: https://orderscribe.burcenko.com/privacy
-
-= WordPress AI Client (only if you choose it) =
-
-Purchase-order content is sent to the AI provider you chose in Settings > Connectors, under that provider's terms and privacy policy. The plugin itself sends it nowhere else in this mode.
 
 = Microsoft (only if you connect a Microsoft 365 or Outlook.com mailbox) =
 When you press Connect Microsoft mailbox, the plugin signs in through login.microsoftonline.com and then reads new emails in that mailbox's Inbox through Microsoft Graph (graph.microsoft.com) every 15 minutes: the email's sender, subject, text, headers and attachments. It asks only for permission to read mail (Mail.Read, and Mail.Read.Shared if you set a shared mailbox), your address (User.Read) and to stay signed in (offline_access, so it can read every 15 minutes without asking you again). It stores Microsoft's renewable sign-in token in your database, never your password. Disconnect or uninstall deletes it. Microsoft terms: https://www.microsoft.com/servicesagreement , privacy: https://privacy.microsoft.com/privacystatement
 
 = Anthropic API =
 
-With your own key, this plugin sends purchase-order content to the Anthropic API (https://api.anthropic.com) to read it. This happens each time you upload or paste an order, and each time the optional mailbox check finds a new order email. What is sent: the order file you uploaded or that was attached to the email, and the email's sender address, subject and text. When a line cannot be matched by code or exact name, a second request sends the order lines with product names, SKUs and prices from your catalog (the whole catalog up to 400 products, otherwise the closest names for each line). The purchase order itself can contain personal data of the person who ordered (name, email, phone, delivery address); that data is sent with it. Your store's customer list and orders are not sent. The plugin adds a suggested paragraph to Settings > Privacy for your privacy policy.
+The OrderScribe service sends purchase-order content to the Anthropic API (https://api.anthropic.com) to read it. This happens each time you upload or paste an order, and each time the optional mailbox check finds a new order email. What is sent: the order file you uploaded or that was attached to the email, and the email's sender address, subject and text. When a line cannot be matched by code or exact name, a second request sends the order lines with product names, SKUs and prices from your catalog (the whole catalog up to 400 products, otherwise the closest names for each line). The purchase order itself can contain personal data of the person who ordered (name, email, phone, delivery address); that data is sent with it. Your store's customer list and orders are not sent. The plugin adds a suggested paragraph to Settings > Privacy for your privacy policy.
 
-With your own Anthropic API key, the API is billed by Anthropic to you.
 Anthropic terms: https://www.anthropic.com/legal/commercial-terms
 Anthropic privacy policy: https://www.anthropic.com/legal/privacy
 
 == Installation ==
 
 1. Install and activate the plugin (WooCommerce must be active).
-2. Go to WooCommerce > OrderScribe > Settings and press "Connect to the OrderScribe service", or paste your own Anthropic API key.
+2. Go to WooCommerce > OrderScribe > Settings and press "Connect to the OrderScribe service".
 3. Upload a purchase order on the Purchase orders tab, or set up the mailbox.
 
 == Frequently Asked Questions ==
 
 = Does it work with wholesale price plugins? =
-Yes, with WooCommerce Wholesale Prices (the customer's wholesale role price, plus the category, general and quantity discounts of its premium add-on, read through the plugin's own price functions) and B2BKing (prices per customer and per customer group, sale price first, tiered prices for the ordered quantity, and discount rules shown as the product price). With "Use my store prices" each line gets the price this customer pays for that quantity; products without one keep the store price. Prices are read as that customer, so rules for one customer or group apply. B2BKing discount rules that show only as a cart discount, and rule conditions on the cart total, count only the line itself. Other plugins can give the price through the potoorder_customer_price filter.
+Yes. With "Use my store prices" each line gets the price this customer pays for that quantity; products without one keep the store price. Found by themselves, each checked in a test store against what a logged-in customer sees in the cart:
+
+* Wholesale Suite (WooCommerce Wholesale Prices)
+* B2BKing
+* Whols
+* WholesaleX
+* Tiered Pricing Table for WooCommerce
+* Role Based Pricing for Woo by Meow Crew
+* ELEX WooCommerce Role Based Pricing
+* Product Prices by User Roles for WooCommerce
+* Wholesale for WooCommerce
+
+You use another one? Tick "I use another price plugin" in Settings: OrderScribe then asks your own shop what this customer would pay in the cart. It does that with one signed request from your store to itself; nothing leaves your store, and the customer's real cart is not touched. If the price cannot be read, the order waits for you and says so.
+
+Discounts given as a coupon or a separate cart fee are not part of a product's price and are not read. Developers can give the price through the potoorder_customer_price filter.
 
 = What if the buyer writes another price? =
 With the price check on (default), an order whose price differs from what this customer pays by more than 1% waits for you, with both prices shown in the line. A buyer who writes net prices into a store with gross prices, or the other way round, is not stopped for that.
@@ -93,15 +101,28 @@ Mailbox checking is then off. Uploading and pasting orders still work.
 Any mailbox that allows IMAP over SSL with a password: your host's own mail, or Gmail with an app password (needs 2-Step Verification). Microsoft 365 and Outlook.com: register an app in Microsoft Entra (public client, delegated permission Mail.Read), enter its Application (client) ID as Own Microsoft app ID in Settings, choose Microsoft as the mailbox type and press Connect Microsoft mailbox; you sign in once at Microsoft, no password is stored and no PHP imap extension is needed. A shared mailbox such as orders@ works too: enter its address as the shared mailbox and sign in with an account that has access to it. In a work account, Microsoft may ask that an administrator allows the app once; if you run your own Microsoft 365, that is you. If your organisation blocks sign-in codes, use Sign in another way on the same page.
 
 = Who can change the settings? =
-Only administrators: the settings hold the mailbox password and the API key. Shop managers can upload, paste and review purchase orders.
+Only administrators: the settings hold the mailbox password. Shop managers can upload, paste and review purchase orders.
 
 = Does every attachment count as one order read? =
-Yes, each attached file is read on its own (up to 5 files per email; the same file attached twice is read once). With your own key you pay Anthropic per read; on the service each file counts towards the monthly allowance.
+Yes, each attached file is read on its own (up to 5 files per email; the same file attached twice is read once). Each file that is an order counts as one order towards the monthly allowance; a scan or photo order of 1 to 4 pages counts as 1, of 5 to 8 pages as 2 at most, of 9 to 12 pages as 3 at most, and so on.
 
 = What happens after the 5 free orders on the service? =
-The next order waits with a message until you enter a licence key or your own Anthropic key. The free orders do not come back next month or when you connect the store again. Orders that fail to read and documents that are not orders are not counted.
+The next order waits with a message until you buy a plan or enter a licence key. On a paid plan a busy month reads on to 20% over your plan at no extra cost; then new orders wait until you take a bigger plan or the next month starts. You can change plans in Settings at any time: a bigger one starts at once and you pay only the difference for the days left in your paid month, a smaller one starts with your next payment. The free orders do not come back next month or when you connect the store again. A read that fails because of an error on our side and a document that is not an order are not counted.
 
 == Changelog ==
+
+= 0.8.5 =
+* Scans and photos are read twice, page by page, from different pictures of the same page. Only when both readings agree on every line can the order be created by itself; otherwise it waits for you with the doubtful lines marked.
+* The original document is shown next to the lines while an order waits for you. It stays in your store and is deleted when the order is created, at the latest after 30 days.
+* More kinds of scans are straightened: with a hidden text layer, compressed, black and white.
+* A blurred photo of an order is reported as unreadable and no longer filed as "not a purchase order".
+* Barcodes (EAN, UPC) on the order find the product by WooCommerce's barcode field.
+* Long orders and several pages count as one order (a scan or photo order up to four pages); invoices and other documents that are not orders no longer count on paid plans either.
+* Works with WordPress 6.5 and later again.
+* Fixed: large photos could not be opened on servers whose PHP uses the system's graphics library. CSV files in Baltic and Central European code pages were read with question marks on PHP 7.4.
+* Orders are read only through the OrderScribe service. Reading with your own Anthropic key or the WordPress AI Client is removed; a saved Anthropic key is deleted from the settings.
+* Customer prices from seven more price plugins: Whols, WholesaleX, Tiered Pricing Table, Role Based Pricing by Meow Crew, ELEX Role Based Pricing, Product Prices by User Roles and Wholesale for WooCommerce. For any other one, tick a box and the price comes from your shop's own cart.
+* Three plans in settings: Starter, Standard and Pro. Pay by card on a secure payment page and the plan switches on in the store by itself, no licence key to copy. Change to a bigger or smaller plan with one button.
 
 = 0.8.4.1 =
 * Fixed: with "Use the prices written on the purchase order", an order for which you changed the quantity kept the buyer's full line total. 2 sent of 10 ordered at 5.00 now costs 10.00, not 50.00. If the order counts pieces and you type cases (2 cases for 1000 pieces), the total stays as the buyer wrote it.
